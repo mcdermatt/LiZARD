@@ -7,6 +7,8 @@ Exploring LiDAR-Based Neural Hazard Fields
 
 * incorporate density into total hashmap visualiztion
 
+* add rgb color channel
+
 * implement **knot-flow-guided coarse-to-fine Marching Cubes** in `train_live.py` (use the learned knot shift network on virtual multi-viewpoint probe rays to discover thin occupied blocks without leaking training data, enabling $O(R^2)$ high-res `256–512+` meshing)
 
 * make online 3D visualization for trainig (alternative to jupyter notebook)

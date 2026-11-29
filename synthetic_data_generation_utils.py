@@ -890,22 +890,51 @@ def trace_scene_rays(
     N = rays_o.shape[0]
     num_objects = len(scene)
 
-    if num_objects == 0:
+    if num_objects == 0 or N == 0:
         return [{"hits": [], "remaining_transmittance": 1.0} for _ in range(N)]
 
-    # Intersect all rays with all objects
-    # t_enters: (num_objects, N), t_exits: (num_objects, N)
-    t_enters = np.zeros((num_objects, N))
-    t_exits = np.zeros((num_objects, N))
-    n_enters = np.zeros((num_objects, N, 3))
-    n_exits = np.zeros((num_objects, N, 3))
+    # Exact bounding-sphere range cull: skip primitives guaranteed to lie beyond max_range
+    o_min = rays_o.min(axis=0)
+    o_max = rays_o.max(axis=0)
+    origin_center = 0.5 * (o_min + o_max)
+    origin_radius = float(np.linalg.norm(0.5 * (o_max - o_min)))
+    cull_limit = float(max_range) + origin_radius + 1e-6
 
+    active_orig_idx: List[int] = []
+    active_objects: List[SceneObject] = []
     for obj_i, obj in enumerate(scene.objects):
+        if isinstance(obj, Sphere):
+            bound_r = float(obj.radius)
+        elif isinstance(obj, Box):
+            bound_r = 0.5 * float(np.linalg.norm(obj.size))
+        elif isinstance(obj, Cylinder):
+            bound_r = float(np.hypot(obj.radius, 0.5 * obj.height))
+        else:
+            bound_r = float("inf")
+        if np.isfinite(bound_r):
+            dist = float(np.linalg.norm(obj.center - origin_center))
+            if dist - bound_r > cull_limit:
+                continue
+        active_orig_idx.append(obj_i)
+        active_objects.append(obj)
+
+    num_active = len(active_objects)
+    if num_active == 0:
+        return [{"hits": [], "remaining_transmittance": 1.0} for _ in range(N)]
+
+    # Intersect all rays with active objects within sensor range
+    # t_enters: (num_active, N), t_exits: (num_active, N)
+    t_enters = np.zeros((num_active, N))
+    t_exits = np.zeros((num_active, N))
+    n_enters = np.zeros((num_active, N, 3))
+    n_exits = np.zeros((num_active, N, 3))
+
+    for local_i, obj in enumerate(active_objects):
         t_in, t_out, n_in, n_out = obj.intersect_rays(rays_o, rays_d)
-        t_enters[obj_i] = t_in
-        t_exits[obj_i] = t_out
-        n_enters[obj_i] = n_in
-        n_exits[obj_i] = n_out
+        t_enters[local_i] = t_in
+        t_exits[local_i] = t_out
+        n_enters[local_i] = n_in
+        n_exits[local_i] = n_out
 
     # Vectorized hit filter: only inspect objects actually intersected by each ray
     actual_in_all = np.maximum(t_enters, min_range)
@@ -920,8 +949,8 @@ def trace_scene_rays(
 
     ray_hits_idx: List[List[int]] = [[] for _ in range(N)]
     hit_objs, hit_rays = np.nonzero(valid_mask)
-    for obj_i, ray_i in zip(hit_objs.tolist(), hit_rays.tolist()):
-        ray_hits_idx[ray_i].append(obj_i)
+    for local_i, ray_i in zip(hit_objs.tolist(), hit_rays.tolist()):
+        ray_hits_idx[ray_i].append(local_i)
 
     results = []
 
@@ -936,10 +965,11 @@ def trace_scene_rays(
 
         # Collect all valid contacted objects for this ray
         candidate_hits = []
-        for obj_i in hit_obj_list:
-            actual_in = float(actual_in_all[obj_i, ray_i])
-            actual_out = float(actual_out_all[obj_i, ray_i])
-            chord = float(chords_all[obj_i, ray_i])
+        for local_i in hit_obj_list:
+            orig_i = active_orig_idx[local_i]
+            actual_in = float(actual_in_all[local_i, ray_i])
+            actual_out = float(actual_out_all[local_i, ray_i])
+            chord = float(chords_all[local_i, ray_i])
             candidate_hits.append({
                 "t": actual_in,
                 "t_in": actual_in,
@@ -948,12 +978,12 @@ def trace_scene_rays(
                 "point": ray_origin + actual_in * ray_dir,
                 "point_in": ray_origin + actual_in * ray_dir,
                 "point_out": ray_origin + actual_out * ray_dir,
-                "normal": n_enters[obj_i, ray_i],
-                "normal_in": n_enters[obj_i, ray_i],
-                "normal_out": n_exits[obj_i, ray_i],
-                "object_idx": obj_i,
-                "object_name": scene.objects[obj_i].name,
-                "density": scene.objects[obj_i].density,
+                "normal": n_enters[local_i, ray_i],
+                "normal_in": n_enters[local_i, ray_i],
+                "normal_out": n_exits[local_i, ray_i],
+                "object_idx": orig_i,
+                "object_name": scene.objects[orig_i].name,
+                "density": scene.objects[orig_i].density,
             })
 
         # Sort contacts in order of distance from sensor: working outwards

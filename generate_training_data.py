@@ -12,7 +12,9 @@ Produces:
 """
 
 import argparse
+import concurrent.futures
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -295,6 +297,274 @@ def add_tree(
     )
 
 
+def add_complex_tree(
+    scene: Scene,
+    base_xy: Tuple[float, float],
+    trunk_height: float = 6.5,
+    trunk_radius: float = 0.36,
+    crown_radius: float = 2.2,
+    num_primary: int = 5,
+    sub_branches_per_bough: int = 2,
+    foliage_density: float = 0.25,
+    overhang_target_xy: Optional[Tuple[float, float]] = None,
+    num_overhang_boughs: int = 0,
+    rng: Optional[np.random.Generator] = None,
+    name_prefix: str = "ctree",
+) -> None:
+    """Adds a large, complex multi-level branching tree with:
+      - Tapered two-segment trunk (lower buttress + slightly kinked upper leader)
+      - Multiple primary boughs radiating at varied heights/angles
+      - Intricate secondary sub-branches forking off each primary bough
+      - Optional long sweeping overarching boughs aimed across a nearby path
+      - Multi-scale porous foliage clouds draped along boughs, sub-tips, and crown
+    """
+    if rng is None:
+        rng = np.random.default_rng(0)
+
+    bx, by = float(base_xy[0]), float(base_xy[1])
+    base = np.array([bx, by, 0.0], dtype=np.float64)
+
+    # Slight trunk lean (bias gently toward overhang target if provided)
+    lean_x = float(rng.uniform(-0.045, 0.045))
+    lean_y = float(rng.uniform(-0.045, 0.045))
+    if overhang_target_xy is not None and num_overhang_boughs > 0:
+        to_path = np.array([overhang_target_xy[0] - bx, overhang_target_xy[1] - by], dtype=np.float64)
+        tp_norm = float(np.linalg.norm(to_path))
+        if tp_norm > 1e-3:
+            to_path /= tp_norm
+            lean_x += 0.055 * float(to_path[0])
+            lean_y += 0.055 * float(to_path[1])
+
+    lower_axis = np.array([lean_x, lean_y, 1.0], dtype=np.float64)
+    lower_axis /= np.linalg.norm(lower_axis)
+    h_split = trunk_height * float(rng.uniform(0.54, 0.66))
+    h_upper = trunk_height - h_split
+    split_pt = base + h_split * lower_axis
+
+    # Lower main trunk
+    scene.add_cylinder(
+        center=(base + 0.5 * h_split * lower_axis).tolist(),
+        radius=trunk_radius,
+        height=h_split,
+        axis=lower_axis.tolist(),
+        density=85.0,
+        name=f"{name_prefix}_trunk_lower",
+    )
+
+    # Upper tapered leader with subtle organic bend
+    kink = np.array([rng.uniform(-0.11, 0.11), rng.uniform(-0.11, 0.11), 0.0], dtype=np.float64)
+    upper_axis = lower_axis + kink
+    upper_axis /= np.linalg.norm(upper_axis)
+    trunk_top = split_pt + h_upper * upper_axis
+    scene.add_cylinder(
+        center=(split_pt + 0.5 * h_upper * upper_axis).tolist(),
+        radius=max(0.08, trunk_radius * 0.72),
+        height=h_upper,
+        axis=upper_axis.tolist(),
+        density=80.0,
+        name=f"{name_prefix}_trunk_upper",
+    )
+
+    # Secondary upper fork leader on large trees for natural forked crown geometry
+    if trunk_height >= 5.2:
+        fork_az = float(rng.uniform(0.0, 2.0 * np.pi))
+        fork_dir = np.array([
+            0.34 * np.cos(fork_az),
+            0.34 * np.sin(fork_az),
+            0.94,
+        ], dtype=np.float64)
+        fork_dir /= np.linalg.norm(fork_dir)
+        fork_len = h_upper * float(rng.uniform(0.68, 0.90))
+        fork_tip = split_pt + fork_len * fork_dir
+        scene.add_cylinder(
+            center=(split_pt + 0.5 * fork_len * fork_dir).tolist(),
+            radius=max(0.07, trunk_radius * 0.48),
+            height=fork_len,
+            axis=fork_dir.tolist(),
+            density=75.0,
+            name=f"{name_prefix}_trunk_fork",
+        )
+        scene.add_sphere(
+            center=(fork_tip + np.array([0.0, 0.0, 0.22 * crown_radius])).tolist(),
+            radius=0.68 * crown_radius,
+            density=foliage_density * 0.92,
+            name=f"{name_prefix}_crown_fork",
+        )
+
+    def trunk_point_at(frac: float) -> np.ndarray:
+        z_frac = frac * trunk_height
+        if z_frac <= h_split:
+            return base + z_frac * lower_axis
+        return split_pt + (z_frac - h_split) * upper_axis
+
+    def add_bough_with_subbranches(
+        p_attach: np.ndarray,
+        b_dir: np.ndarray,
+        b_len: float,
+        b_rad: float,
+        n_sub: int,
+        b_tag: str,
+        add_mid_foliage: bool = False,
+    ) -> None:
+        b_dir = b_dir / np.linalg.norm(b_dir)
+        b_tip = p_attach + b_len * b_dir
+        scene.add_cylinder(
+            center=(p_attach + 0.5 * b_len * b_dir).tolist(),
+            radius=b_rad,
+            height=b_len,
+            axis=b_dir.tolist(),
+            density=65.0,
+            name=f"{name_prefix}_{b_tag}",
+        )
+
+        # Horizontal azimuth of this bough for lateral sub-branch forking
+        b_az = float(np.arctan2(b_dir[1], b_dir[0]))
+        b_el = float(np.arcsin(np.clip(b_dir[2], -0.95, 0.95)))
+
+        for s_i in range(n_sub):
+            s_frac = float(rng.uniform(0.38, 0.80))
+            s_attach = p_attach + s_frac * b_len * b_dir
+            side_sgn = 1.0 if (s_i % 2 == 0) else -1.0
+            s_az = b_az + side_sgn * float(np.deg2rad(rng.uniform(26.0, 56.0)))
+            s_el = float(np.clip(b_el + np.deg2rad(rng.uniform(-16.0, 24.0)), np.deg2rad(-12.0), np.deg2rad(55.0)))
+            s_dir = np.array([
+                np.cos(s_el) * np.cos(s_az),
+                np.cos(s_el) * np.sin(s_az),
+                np.sin(s_el),
+            ], dtype=np.float64)
+            s_len = b_len * float(rng.uniform(0.38, 0.62))
+            s_tip = s_attach + s_len * s_dir
+            # Keep overhead branches safely above the LiDAR sensor height
+            if s_tip[2] < 2.55:
+                s_el = max(s_el, np.deg2rad(8.0))
+                s_dir = np.array([
+                    np.cos(s_el) * np.cos(s_az),
+                    np.cos(s_el) * np.sin(s_az),
+                    np.sin(s_el),
+                ], dtype=np.float64)
+                s_tip = s_attach + s_len * s_dir
+            s_rad = max(0.038, b_rad * float(rng.uniform(0.45, 0.62)))
+            scene.add_cylinder(
+                center=(s_attach + 0.5 * s_len * s_dir).tolist(),
+                radius=s_rad,
+                height=s_len,
+                axis=s_dir.tolist(),
+                density=58.0,
+                name=f"{name_prefix}_{b_tag}_sub{s_i + 1}",
+            )
+            # Porous foliage puff at the sub-branch tip
+            sub_fol_r = crown_radius * float(rng.uniform(0.34, 0.48))
+            fol_c = s_tip + np.array([0.0, 0.0, 0.14])
+            if fol_c[2] - sub_fol_r < 2.15:
+                fol_c[2] = 2.15 + sub_fol_r
+            scene.add_sphere(
+                center=fol_c.tolist(),
+                radius=sub_fol_r,
+                density=foliage_density * float(rng.uniform(0.85, 1.15)),
+                name=f"{name_prefix}_{b_tag}_subfol{s_i + 1}",
+            )
+
+        # Foliage puff at primary bough tip (and optionally mid-bough for long overhanging limbs)
+        tip_r = crown_radius * float(rng.uniform(0.46, 0.62))
+        tip_c = b_tip + np.array([0.0, 0.0, 0.18])
+        if tip_c[2] - tip_r < 2.15:
+            tip_c[2] = 2.15 + tip_r
+        scene.add_sphere(
+            center=tip_c.tolist(),
+            radius=tip_r,
+            density=foliage_density,
+            name=f"{name_prefix}_{b_tag}_fol",
+        )
+        if add_mid_foliage:
+            mid_r = crown_radius * float(rng.uniform(0.40, 0.54))
+            mid_c = p_attach + 0.58 * b_len * b_dir + np.array([0.0, 0.0, 0.25])
+            if mid_c[2] - mid_r < 2.25:
+                mid_c[2] = 2.25 + mid_r
+            scene.add_sphere(
+                center=mid_c.tolist(),
+                radius=mid_r,
+                density=foliage_density * 0.90,
+                name=f"{name_prefix}_{b_tag}_midfol",
+            )
+
+    # 1. Explicit sweeping overhanging boughs aimed across the trail
+    path_az = 0.0
+    if overhang_target_xy is not None and num_overhang_boughs > 0:
+        path_az = float(np.arctan2(overhang_target_xy[1] - by, overhang_target_xy[0] - bx))
+        dist_to_path = float(np.hypot(overhang_target_xy[0] - bx, overhang_target_xy[1] - by))
+        for oh_i in range(num_overhang_boughs):
+            # Attach high enough (z >= 2.8m) to arch cleanly over the trail
+            min_frac = min(0.75, max(0.44, 3.05 / max(trunk_height, 1.0)))
+            attach_f = float(np.clip(min_frac + 0.14 * oh_i + rng.uniform(-0.04, 0.04), min_frac, 0.86))
+            p_att = trunk_point_at(attach_f)
+            az_spread = float(np.deg2rad(rng.uniform(-24.0, 24.0)))
+            oh_az = path_az + az_spread
+            # Gently arching upward/outward limb spanning over the path
+            oh_el = float(np.deg2rad(rng.uniform(6.0, 22.0)))
+            oh_dir = np.array([
+                np.cos(oh_el) * np.cos(oh_az),
+                np.cos(oh_el) * np.sin(oh_az),
+                np.sin(oh_el),
+            ], dtype=np.float64)
+            # Reach well over the trail centerline!
+            oh_len = float(np.clip(dist_to_path * rng.uniform(0.95, 1.35), crown_radius * 1.15, crown_radius * 2.15))
+            oh_rad = max(0.075, trunk_radius * float(rng.uniform(0.34, 0.44)))
+            add_bough_with_subbranches(
+                p_attach=p_att,
+                b_dir=oh_dir,
+                b_len=oh_len,
+                b_rad=oh_rad,
+                n_sub=max(2, sub_branches_per_bough),
+                b_tag=f"overhang_{oh_i + 1}",
+                add_mid_foliage=True,
+            )
+
+    # 2. General radiating primary boughs around the rest of the tree
+    az_base = float(rng.uniform(0.0, 360.0))
+    if num_primary > 0:
+        attach_fracs = np.linspace(0.40, 0.84, num_primary)
+        for b_i in range(num_primary):
+            az_deg = az_base + (360.0 * b_i / num_primary) + float(rng.uniform(-20.0, 20.0))
+            el_deg = float(rng.uniform(16.0, 40.0))
+            az = np.deg2rad(az_deg)
+            el = np.deg2rad(el_deg)
+            b_dir = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)], dtype=np.float64)
+            p_att = trunk_point_at(float(attach_fracs[b_i]))
+            b_len = crown_radius * float(rng.uniform(0.85, 1.30)) * (1.0 - 0.16 * (b_i / max(1, num_primary - 1)))
+            b_rad = max(0.055, trunk_radius * float(rng.uniform(0.28, 0.38)))
+            add_bough_with_subbranches(
+                p_attach=p_att,
+                b_dir=b_dir,
+                b_len=b_len,
+                b_rad=b_rad,
+                n_sub=sub_branches_per_bough,
+                b_tag=f"bough_{b_i + 1}",
+                add_mid_foliage=(b_len > 2.4),
+            )
+
+    # 3. Overlapping multi-lobe porous crown spheres at the top
+    crown_main_c = trunk_top + np.array([0.0, 0.0, 0.26 * crown_radius])
+    scene.add_sphere(
+        center=crown_main_c.tolist(),
+        radius=crown_radius,
+        density=foliage_density,
+        name=f"{name_prefix}_crown_main",
+    )
+    for lobe_i in range(2):
+        lobe_az = float(rng.uniform(0.0, 2.0 * np.pi))
+        lobe_c = trunk_top + np.array([
+            0.46 * crown_radius * np.cos(lobe_az),
+            0.46 * crown_radius * np.sin(lobe_az),
+            (0.45 + 0.18 * lobe_i) * crown_radius,
+        ])
+        scene.add_sphere(
+            center=lobe_c.tolist(),
+            radius=(0.78 - 0.12 * lobe_i) * crown_radius,
+            density=foliage_density * (0.88 - 0.08 * lobe_i),
+            name=f"{name_prefix}_crown_lobe_{lobe_i + 1}",
+        )
+
+
 def add_chain_link_fence(
     scene: Scene,
     waypoints_xy: List[Tuple[float, float]],
@@ -478,6 +748,548 @@ def build_forest_scene() -> Scene:
     return scene
 
 
+def _forest_trail_centerline_y(x: float) -> float:
+    """Winding multi-harmonic trail centerline y(x) that meanders +/-5.4m through the woods
+    before straightening into the cabin approach around x=46.0."""
+    taper = float(np.clip((41.5 - x) / 11.0, 0.0, 1.0))
+    return float(
+        (4.0 * np.sin(0.088 * (x + 50.0)) + 1.65 * np.sin(0.205 * (x + 32.0))) * taper
+    )
+
+
+def _forest_trail_tangent_normal(x: float, dx: float = 0.25) -> Tuple[np.ndarray, np.ndarray]:
+    """Returns unit 2D tangent (tx, ty) and left-hand normal (-ty, tx) along the trail at x."""
+    dy = _forest_trail_centerline_y(x + dx) - _forest_trail_centerline_y(x - dx)
+    t = np.array([2.0 * dx, dy], dtype=np.float64)
+    t /= np.linalg.norm(t)
+    n = np.array([-t[1], t[0]], dtype=np.float64)
+    return t, n
+
+
+def _point_to_segment_dist_2d(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    """Euclidean 2D distance from point (px, py) to line segment (ax, ay)-(bx, by)."""
+    abx, aby = bx - ax, by - ay
+    ab_len_sq = abx * abx + aby * aby
+    if ab_len_sq < 1e-12:
+        return float(np.hypot(px - ax, py - ay))
+    t = float(np.clip(((px - ax) * abx + (py - ay) * aby) / ab_len_sq, 0.0, 1.0))
+    cx, cy = ax + t * abx, ay + t * aby
+    return float(np.hypot(px - cx, py - cy))
+
+
+def _make_trail_offset_waypoints(
+    x_start: float,
+    x_end: float,
+    num_pts: int,
+    side_sgn: float,
+    offsets: List[float],
+) -> List[Tuple[float, float]]:
+    """Generates curved fence waypoints offset perpendicularly from the winding trail."""
+    xs = np.linspace(x_start, x_end, num_pts)
+    wps: List[Tuple[float, float]] = []
+    for idx, xv in enumerate(xs):
+        xf = float(xv)
+        yc = _forest_trail_centerline_y(xf)
+        _, n = _forest_trail_tangent_normal(xf)
+        off = float(offsets[min(idx, len(offsets) - 1)])
+        wx = xf + side_sgn * off * float(n[0])
+        wy = yc + side_sgn * off * float(n[1])
+        wps.append((float(np.clip(wx, -55.0, 54.0)), float(np.clip(wy, -17.0, 17.0))))
+    return wps
+
+
+def build_forest_trail_scene() -> Scene:
+    """Builds a long, winding (~116m x 38m) deep-forest corridor scene with an S-curved
+    trail leading ~95m up to a rustic cabin at the +X end.
+
+    Designed as a scalable corridor benchmark featuring:
+      - Long meandering S-curve path (swings +/-5.4m laterally) straightening into the cabin yard.
+      - 8 multi-segment semi-transparent chain-link fences hugging the winding trail & cabin yard.
+      - Large veteran canopy trees with intricate forked trunks, primary boughs, and secondary
+        sub-branches arching directly overhead across the path.
+      - Dense multi-layered trees extending 10-15m+ off both sides of the path.
+      - Rich multi-tier understory from dense tall grass & ferns along the trail shoulders up
+        through mid bushes to big overgrown shrubs beginning to encroach over the path edges.
+    """
+    scene = Scene()
+    rng = np.random.default_rng(2026)
+
+    # 1. Long forest corridor floor (116m along X, 38m along Y)
+    scene.add_box(center=[0.0, 0.0, -0.15], size=[116.0, 38.0, 0.30], density=100.0, name="ground")
+
+    # 2. Cabin at the +X end of the trail, facing -X straight down the final approach
+    cabin_x_front = 46.0
+    add_cabin(scene, x_front=cabin_x_front, y_center=0.0, wall_density=100.0, glass_density=8.5)
+
+    # 3. 8 multi-segment semi-transparent chain-link fences curving alongside the trail & cabin yard
+    fence_specs: List[Tuple[str, List[Tuple[float, float]], float, float]] = [
+        (
+            "chain_link_fence_S1",
+            _make_trail_offset_waypoints(-47.5, -28.0, 5, -1.0, [3.0, 3.4, 3.2, 3.6, 3.1]),
+            2.25,
+            2.4,
+        ),
+        (
+            "chain_link_fence_N1",
+            _make_trail_offset_waypoints(-44.0, -23.5, 5, 1.0, [3.2, 3.7, 3.3, 3.0, 3.5]),
+            2.30,
+            2.4,
+        ),
+        (
+            "chain_link_fence_S2",
+            _make_trail_offset_waypoints(-22.0, -3.0, 5, -1.0, [3.1, 3.6, 3.8, 3.2, 3.4]),
+            2.30,
+            2.4,
+        ),
+        (
+            "chain_link_fence_N2",
+            _make_trail_offset_waypoints(-16.5, 4.5, 5, 1.0, [3.3, 2.9, 3.4, 3.7, 3.2]),
+            2.35,
+            2.4,
+        ),
+        (
+            "chain_link_fence_S3",
+            _make_trail_offset_waypoints(3.0, 23.0, 5, -1.0, [3.2, 3.5, 3.0, 3.6, 3.3]),
+            2.25,
+            2.4,
+        ),
+        (
+            "chain_link_fence_N3",
+            _make_trail_offset_waypoints(10.0, 30.5, 5, 1.0, [3.1, 3.6, 3.8, 3.3, 3.5]),
+            2.30,
+            2.4,
+        ),
+        (
+            "chain_link_fence_cabin_S",
+            [(30.5, _forest_trail_centerline_y(30.5) - 3.4), (37.5, -4.3), (44.8, -5.2)],
+            2.15,
+            2.2,
+        ),
+        (
+            "chain_link_fence_cabin_N",
+            [(33.0, _forest_trail_centerline_y(33.0) + 3.4), (39.0, 4.4), (44.8, 5.2)],
+            2.15,
+            2.2,
+        ),
+    ]
+    fence_segments: List[Tuple[float, float, float, float]] = []
+    for f_name, wps, f_h, f_sp in fence_specs:
+        add_chain_link_fence(
+            scene,
+            waypoints_xy=wps,
+            height=f_h,
+            mesh_thickness=0.04,
+            mesh_density=14.0,
+            post_spacing=f_sp,
+            name_prefix=f_name,
+        )
+        for seg_i in range(len(wps) - 1):
+            fence_segments.append((wps[seg_i][0], wps[seg_i][1], wps[seg_i + 1][0], wps[seg_i + 1][1]))
+
+    def min_fence_dist(px: float, py: float) -> float:
+        return min(_point_to_segment_dist_2d(px, py, ax, ay, bx, by) for ax, ay, bx, by in fence_segments)
+
+    def inside_cabin_clearance(px: float, py: float, margin: float = 1.4) -> bool:
+        return (cabin_x_front - margin <= px <= cabin_x_front + 4.0 + margin) and (abs(py) <= 2.3 + margin)
+
+    # Pre-sample trail centerline for fast accurate perpendicular distance checks
+    trail_xs = np.linspace(-50.0, 45.5, 380)
+    trail_ys = np.array([_forest_trail_centerline_y(float(xv)) for xv in trail_xs], dtype=np.float64)
+    trail_pts = np.stack([trail_xs, trail_ys], axis=-1)
+
+    def nearest_trail_point_and_dist(px: float, py: float) -> Tuple[Tuple[float, float], float]:
+        d2 = (trail_pts[:, 0] - px) ** 2 + (trail_pts[:, 1] - py) ** 2
+        idx = int(np.argmin(d2))
+        return (float(trail_pts[idx, 0]), float(trail_pts[idx, 1])), float(np.sqrt(d2[idx]))
+
+    # 4. Natural trail clutter: mossy fallen logs & boulders along the winding path & woods
+    for l_i, lx in enumerate(np.linspace(-44.0, 39.0, 10)):
+        sgn = -1.0 if (l_i % 2 == 0) else 1.0
+        yc = _forest_trail_centerline_y(float(lx))
+        _, n = _forest_trail_tangent_normal(float(lx))
+        off = float(rng.uniform(4.2, 8.5))
+        cx = float(lx + sgn * off * n[0])
+        cy = float(np.clip(yc + sgn * off * n[1], -16.5, 16.5))
+        if inside_cabin_clearance(cx, cy, margin=1.5):
+            continue
+        ang = float(rng.uniform(0.0, np.pi))
+        lr = float(rng.uniform(0.18, 0.28))
+        lh = float(rng.uniform(3.0, 4.8))
+        scene.add_cylinder(
+            center=[cx, cy, lr],
+            radius=lr,
+            height=lh,
+            axis=[float(np.cos(ang)), float(np.sin(ang)), 0.0],
+            density=80.0,
+            name=f"fallen_log_{l_i + 1:02d}",
+        )
+
+    for b_i, bx in enumerate(np.linspace(-46.0, 43.0, 14)):
+        sgn = 1.0 if (b_i % 2 == 0) else -1.0
+        yc = _forest_trail_centerline_y(float(bx))
+        _, n = _forest_trail_tangent_normal(float(bx))
+        off = float(rng.uniform(2.5, 5.2))
+        cx = float(bx + sgn * off * n[0])
+        cy = float(np.clip(yc + sgn * off * n[1], -16.5, 16.5))
+        if inside_cabin_clearance(cx, cy, margin=1.0):
+            continue
+        _, d_trail = nearest_trail_point_and_dist(cx, cy)
+        if d_trail < 2.2:
+            continue
+        br = float(rng.uniform(0.40, 0.72))
+        scene.add_sphere(
+            center=[cx, cy, 0.45 * br],
+            radius=br,
+            density=100.0,
+            name=f"boulder_{b_i + 1:02d}",
+        )
+
+    # 5. Trees: giant overhanging veterans, complex trailside trees, and far-extending deep woods
+    placed_trunks: List[Tuple[float, float, float]] = []
+    tree_idx = 0
+
+    def can_place_trunk(tx: float, ty: float, trunk_r: float, min_trail_dist: float = 2.75) -> bool:
+        if abs(tx) > 55.8 or abs(ty) > 17.4:
+            return False
+        if inside_cabin_clearance(tx, ty, margin=1.6):
+            return False
+        _, d_trail = nearest_trail_point_and_dist(tx, ty)
+        if tx < cabin_x_front - 0.5 and d_trail < min_trail_dist:
+            return False
+        if min_fence_dist(tx, ty) < max(0.70, trunk_r + 0.40):
+            return False
+        for ox, oy, orad in placed_trunks:
+            if np.hypot(tx - ox, ty - oy) < max(2.2, 2.2 * (trunk_r + orad) + 1.4):
+                return False
+        return True
+
+    # 5a. Giant veteran trees flanking the winding path with massive intricate branches arching OVER the path
+    for g_i, base_x in enumerate(np.linspace(-46.0, 39.0, 15)):
+        sgn = 1.0 if (g_i % 2 == 0) else -1.0
+        tx0 = float(base_x + rng.uniform(-1.2, 1.2))
+        yc = _forest_trail_centerline_y(tx0)
+        _, n = _forest_trail_tangent_normal(tx0)
+        off = float(rng.uniform(3.9, 5.8))
+        if tx0 > 37.0:
+            off += 1.3
+        tx = float(tx0 + sgn * off * n[0])
+        ty = float(yc + sgn * off * n[1])
+        trunk_r = float(rng.uniform(0.44, 0.66))
+        if min_fence_dist(tx, ty) < trunk_r + 0.55:
+            tx += float(sgn * 1.15 * n[0])
+            ty += float(sgn * 1.15 * n[1])
+        if not can_place_trunk(tx, ty, trunk_r, min_trail_dist=3.3):
+            continue
+        nearest_xy, _ = nearest_trail_point_and_dist(tx, ty)
+        tree_idx += 1
+        placed_trunks.append((tx, ty, trunk_r))
+        add_complex_tree(
+            scene,
+            base_xy=(tx, ty),
+            trunk_height=float(rng.uniform(7.4, 10.6)),
+            trunk_radius=trunk_r,
+            crown_radius=float(rng.uniform(2.45, 3.45)),
+            num_primary=int(rng.choice([5, 6])),
+            sub_branches_per_bough=2,
+            foliage_density=float(rng.uniform(0.20, 0.30)),
+            overhang_target_xy=nearest_xy,
+            num_overhang_boughs=int(rng.choice([2, 3])),
+            rng=rng,
+            name_prefix=f"giant_tree_{tree_idx:03d}",
+        )
+
+    # 5b. Medium & large complex trailside trees (both sides, intricate branches, some overhanging)
+    for step_i, base_x in enumerate(np.linspace(-50.0, 42.0, 22)):
+        for side_tag, sgn in (("N", 1.0), ("S", -1.0)):
+            tx0 = float(base_x + (1.1 if side_tag == "S" else 0.0) + rng.uniform(-0.9, 0.9))
+            yc = _forest_trail_centerline_y(tx0)
+            _, n = _forest_trail_tangent_normal(tx0)
+            off = float(rng.uniform(3.1, 6.4))
+            if tx0 > 37.0:
+                off += 1.4
+            tx = float(tx0 + sgn * off * n[0])
+            ty = float(yc + sgn * off * n[1])
+            trunk_r = float(rng.uniform(0.24, 0.40))
+            if min_fence_dist(tx, ty) < trunk_r + 0.50:
+                tx += float(sgn * 1.05 * n[0])
+                ty += float(sgn * 1.05 * n[1])
+            if not can_place_trunk(tx, ty, trunk_r, min_trail_dist=2.85):
+                continue
+            nearest_xy, d_trail = nearest_trail_point_and_dist(tx, ty)
+            tree_idx += 1
+            placed_trunks.append((tx, ty, trunk_r))
+            if (step_i + (0 if side_tag == "N" else 1)) % 4 == 0:
+                # Slender mid-story sapling near the trail
+                add_tree(
+                    scene,
+                    base_xy=(tx, ty),
+                    trunk_height=float(rng.uniform(3.1, 4.2)),
+                    trunk_radius=float(rng.uniform(0.13, 0.20)),
+                    crown_radius=float(rng.uniform(1.05, 1.40)),
+                    num_branches=3,
+                    foliage_density=float(rng.uniform(0.22, 0.30)),
+                    az_offset_deg=float(rng.uniform(0.0, 360.0)),
+                    lean_xy=(float(rng.uniform(-0.04, 0.04)), float(rng.uniform(-0.04, 0.04))),
+                    name_prefix=f"sapling_{side_tag}_{tree_idx:03d}",
+                )
+            else:
+                add_complex_tree(
+                    scene,
+                    base_xy=(tx, ty),
+                    trunk_height=float(rng.uniform(4.8, 7.6)),
+                    trunk_radius=trunk_r,
+                    crown_radius=float(rng.uniform(1.65, 2.40)),
+                    num_primary=int(rng.choice([3, 4, 5])),
+                    sub_branches_per_bough=int(rng.choice([1, 2])),
+                    foliage_density=float(rng.uniform(0.20, 0.30)),
+                    overhang_target_xy=nearest_xy if d_trail < 5.2 else None,
+                    num_overhang_boughs=1 if (d_trail < 5.2 and rng.random() < 0.65) else 0,
+                    rng=rng,
+                    name_prefix=f"trail_tree_{side_tag}_{tree_idx:03d}",
+                )
+
+    # 5c. Deep forest trees extending FAR off both sides of the path (out to |y| ~ 17m)
+    for band_idx, (off_lo, off_hi, n_x) in enumerate(((7.0, 11.5, 20), (11.8, 17.5, 18))):
+        for base_x in np.linspace(-53.0, 52.0, n_x):
+            for side_tag, sgn in (("N", 1.0), ("S", -1.0)):
+                tx0 = float(base_x + (1.4 if side_tag == "N" else 0.0) + rng.uniform(-1.3, 1.3))
+                yc = _forest_trail_centerline_y(float(np.clip(tx0, -50.0, 45.5)))
+                lat = float(rng.uniform(off_lo, off_hi))
+                ty = float(yc + sgn * lat)
+                tx = tx0
+                if abs(ty) > 17.2:
+                    # Also populate the opposite wide side of a curve so woods stay full edge-to-edge
+                    ty = float(np.clip(sgn * rng.uniform(11.0, 17.0), -17.2, 17.2))
+                trunk_r = float(rng.uniform(0.26, 0.48))
+                if not can_place_trunk(tx, ty, trunk_r, min_trail_dist=5.5):
+                    continue
+                tree_idx += 1
+                placed_trunks.append((tx, ty, trunk_r))
+                if band_idx == 0 and rng.random() < 0.45:
+                    add_complex_tree(
+                        scene,
+                        base_xy=(tx, ty),
+                        trunk_height=float(rng.uniform(5.8, 9.2)),
+                        trunk_radius=trunk_r,
+                        crown_radius=float(rng.uniform(1.85, 2.75)),
+                        num_primary=int(rng.choice([3, 4])),
+                        sub_branches_per_bough=1,
+                        foliage_density=float(rng.uniform(0.22, 0.32)),
+                        rng=rng,
+                        name_prefix=f"midwood_tree_{side_tag}_{tree_idx:03d}",
+                    )
+                else:
+                    add_tree(
+                        scene,
+                        base_xy=(tx, ty),
+                        trunk_height=float(rng.uniform(5.2, 8.8)),
+                        trunk_radius=trunk_r,
+                        crown_radius=float(rng.uniform(1.65, 2.50)),
+                        num_branches=int(rng.choice([3, 4])),
+                        foliage_density=float(rng.uniform(0.22, 0.32)),
+                        az_offset_deg=float(rng.uniform(0.0, 360.0)),
+                        lean_xy=(float(rng.uniform(-0.03, 0.03)), float(rng.uniform(-0.03, 0.03))),
+                        name_prefix=f"deep_tree_{side_tag}_{tree_idx:03d}",
+                    )
+
+    # 5d. Cabin rear backdrop & trailhead endcap trees
+    endcap_trees = [
+        (51.5, -2.5, 6.8, 0.36, 2.10, 4, 2, "cabin_back"),
+        (51.8,  2.4, 7.2, 0.38, 2.20, 4, 2, "cabin_back"),
+        (51.2, -6.2, 6.0, 0.33, 1.85, 4, 1, "cabin_back"),
+        (51.2,  6.1, 6.4, 0.34, 1.95, 4, 1, "cabin_back"),
+        (54.2, -0.2, 8.2, 0.44, 2.55, 5, 1, "cabin_back"),
+        (-53.5, -2.8, 6.5, 0.35, 2.00, 4, 1, "entry"),
+        (-53.5,  3.1, 7.0, 0.37, 2.15, 4, 1, "entry"),
+    ]
+    for tx, ty, th, tr, cr, np_b, nsub, tag in endcap_trees:
+        if can_place_trunk(tx, ty, tr, min_trail_dist=2.5):
+            tree_idx += 1
+            placed_trunks.append((tx, ty, tr))
+            add_complex_tree(
+                scene,
+                base_xy=(tx, ty),
+                trunk_height=th,
+                trunk_radius=tr,
+                crown_radius=cr,
+                num_primary=np_b,
+                sub_branches_per_bough=nsub,
+                foliage_density=0.25,
+                rng=rng,
+                name_prefix=f"endcap_{tag}_{tree_idx:03d}",
+            )
+
+    # 6. Dense multi-tier understory: tall grass -> medium bushes -> big overgrown shrubs
+    #    (with tall grass & big shrubs actively creeping onto / leaning over the path edges!)
+    foliage_idx = 0
+
+    def add_understory_lobe(
+        sx: float,
+        sy: float,
+        sz: float,
+        sr: float,
+        density: float,
+        tag: str,
+        min_trail_edge_dist: float,
+    ) -> None:
+        nonlocal foliage_idx
+        if abs(sx) > 56.5 or abs(sy) > 17.8:
+            return
+        if inside_cabin_clearance(sx, sy, margin=0.35):
+            return
+        _, d_trail = nearest_trail_point_and_dist(sx, sy)
+        # Allow low tall-grass below sensor height (sz + sr < 0.85) or high overhanging foliage
+        # (sz - sr > 2.10) to encroach closer to/over the path, while keeping sensor tunnel clear!
+        sensor_band = (sz - sr < 2.05) and (sz + sr > 0.82)
+        if sx < cabin_x_front - 0.5:
+            if sensor_band and (d_trail - sr < 0.78):
+                return
+            if not sensor_band and d_trail < min_trail_edge_dist:
+                return
+        foliage_idx += 1
+        scene.add_sphere(
+            center=[float(sx), float(sy), float(sz)],
+            radius=float(sr),
+            density=float(density),
+            name=f"{tag}_{foliage_idx:04d}",
+        )
+
+    # 6a. Dense "tall grass" & fern tufts creeping right onto both shoulders of the trail
+    for base_x in np.linspace(-49.0, 44.5, 62):
+        yc = _forest_trail_centerline_y(float(base_x))
+        _, n = _forest_trail_tangent_normal(float(base_x))
+        for side_tag, sgn in (("N", 1.0), ("S", -1.0)):
+            # Place 1-2 grass/fern tufts per side per step along the path edge & slightly wider
+            for tuft_i in range(2):
+                gx0 = float(base_x + rng.uniform(-0.75, 0.75))
+                off = float(rng.uniform(0.95, 2.35) if tuft_i == 0 else rng.uniform(2.3, 5.2))
+                if gx0 > 41.0 and tuft_i == 0:
+                    off += 1.0  # Keep cabin doorstep clear
+                gx = float(gx0 + sgn * off * n[0])
+                gy = float(yc + sgn * off * n[1])
+                gr = float(rng.uniform(0.34, 0.62))
+                gz = float(rng.uniform(0.14, 0.30))
+                gd = float(rng.uniform(0.55, 1.05))
+                add_understory_lobe(gx, gy, gz, gr, gd, f"tall_grass_{side_tag}", min_trail_edge_dist=0.75)
+
+    # 6b. Medium bushes & brambles densely packing trail margins, fence lines & mid-woods
+    for base_x in np.linspace(-50.0, 44.0, 42):
+        yc = _forest_trail_centerline_y(float(base_x))
+        _, n = _forest_trail_tangent_normal(float(base_x))
+        for side_tag, sgn in (("N", 1.0), ("S", -1.0)):
+            bx0 = float(base_x + rng.uniform(-1.0, 1.0))
+            off = float(rng.uniform(2.15, 7.8))
+            if bx0 > 40.0:
+                off = max(off, 3.2)
+            cx = float(bx0 + sgn * off * n[0])
+            cy = float(yc + sgn * off * n[1])
+            base_r = float(rng.uniform(0.58, 1.05))
+            base_z = float(rng.uniform(0.42, 0.82))
+            dens = float(rng.uniform(0.34, 0.64))
+            n_lobes = int(rng.choice([2, 2, 3]))
+            for lobe_i in range(n_lobes):
+                if lobe_i == 0:
+                    sx, sy, sr, sz = cx, cy, base_r, base_z
+                else:
+                    ang = float(rng.uniform(0.0, 2.0 * np.pi))
+                    dist = float(rng.uniform(0.45, 0.78) * base_r)
+                    sx = cx + dist * np.cos(ang)
+                    sy = cy + dist * np.sin(ang)
+                    sr = base_r * float(rng.uniform(0.65, 0.88))
+                    sz = max(0.32, base_z * float(rng.uniform(0.75, 1.08)))
+                add_understory_lobe(
+                    sx, sy, sz, sr, dens * float(rng.uniform(0.88, 1.12)),
+                    f"shrub_med_{side_tag}", min_trail_edge_dist=1.4,
+                )
+
+    # 6c. Big overgrown shrubs & encroaching thickets (some starting to lean/cover over the path!)
+    for e_i, base_x in enumerate(np.linspace(-46.5, 38.0, 24)):
+        sgn = 1.0 if (e_i % 2 == 0) else -1.0
+        side_tag = "N" if sgn > 0 else "S"
+        ex0 = float(base_x + rng.uniform(-1.1, 1.1))
+        yc = _forest_trail_centerline_y(ex0)
+        _, n = _forest_trail_tangent_normal(ex0)
+        # Main big shrub mass sits just off the trail shoulder
+        off = float(rng.uniform(2.55, 3.65))
+        cx = float(ex0 + sgn * off * n[0])
+        cy = float(yc + sgn * off * n[1])
+        big_r = float(rng.uniform(1.05, 1.55))
+        big_z = float(rng.uniform(0.92, 1.38))
+        dens = float(rng.uniform(0.24, 0.42))
+        add_understory_lobe(cx, cy, big_z, big_r, dens, f"big_shrub_{side_tag}", min_trail_edge_dist=1.4)
+
+        # Lower shoulder lobe creeping into the trail margin
+        low_off = max(1.35, off - 0.85 * big_r)
+        add_understory_lobe(
+            ex0 + sgn * low_off * float(n[0]),
+            yc + sgn * low_off * float(n[1]),
+            float(rng.uniform(0.28, 0.44)),
+            float(rng.uniform(0.45, 0.65)),
+            dens * 1.25,
+            f"big_shrub_creep_{side_tag}",
+            min_trail_edge_dist=0.95,
+        )
+        # Upper arching canopy lobe reaching OVER the path edge (above sensor head height!)
+        arch_off = float(rng.uniform(0.55, 1.65))
+        arch_r = float(rng.uniform(0.75, 1.15))
+        arch_z = float(max(2.15 + arch_r, big_z + 0.72 * big_r))
+        add_understory_lobe(
+            ex0 + sgn * arch_off * float(n[0]),
+            yc + sgn * arch_off * float(n[1]),
+            arch_z,
+            arch_r,
+            dens * 0.90,
+            f"big_shrub_arch_{side_tag}",
+            min_trail_edge_dist=0.30,
+        )
+
+    # 6d. Deep-forest big thickets & understory extending far from the path (out to |y| ~ 16.5m)
+    for base_x in np.linspace(-52.0, 50.0, 26):
+        for side_tag, sgn in (("N", 1.0), ("S", -1.0)):
+            cx = float(base_x + rng.uniform(-1.5, 1.5))
+            yc = _forest_trail_centerline_y(float(np.clip(cx, -50.0, 45.5)))
+            lat = float(rng.uniform(6.5, 15.8))
+            cy = float(yc + sgn * lat)
+            if abs(cy) > 16.8:
+                cy = float(sgn * rng.uniform(9.5, 16.5))
+            big_r = float(rng.uniform(0.95, 1.65))
+            big_z = float(rng.uniform(0.72, 1.35))
+            dens = float(rng.uniform(0.22, 0.42))
+            for lobe_i in range(2):
+                ang = float(rng.uniform(0.0, 2.0 * np.pi))
+                dist = 0.0 if lobe_i == 0 else float(rng.uniform(0.5, 0.85) * big_r)
+                add_understory_lobe(
+                    cx + dist * np.cos(ang),
+                    cy + dist * np.sin(ang),
+                    big_z * (1.0 if lobe_i == 0 else float(rng.uniform(0.75, 1.05))),
+                    big_r * (1.0 if lobe_i == 0 else float(rng.uniform(0.65, 0.85))),
+                    dens,
+                    f"deep_thicket_{side_tag}",
+                    min_trail_edge_dist=4.5,
+                )
+
+    # 6e. Shrubs hugging the cabin foundation & walls
+    cabin_shrubs = [
+        (cabin_x_front - 0.55,  2.80, 0.72, 0.46, 0.55),
+        (cabin_x_front - 0.55, -2.85, 0.76, 0.48, 0.52),
+        (cabin_x_front + 2.00,  3.20, 0.82, 0.52, 0.48),
+        (cabin_x_front + 2.00, -3.20, 0.80, 0.50, 0.50),
+        (cabin_x_front + 4.50,  1.95, 0.85, 0.56, 0.45),
+        (cabin_x_front + 4.50, -2.00, 0.80, 0.52, 0.48),
+    ]
+    for sx, sy, sr, sz, sd in cabin_shrubs:
+        add_understory_lobe(sx, sy, sz, sr, sd, "shrub_cabin", min_trail_edge_dist=2.0)
+
+    return scene
+
+
 def build_default_room_scene() -> Scene:
     """Builds the legacy 10m x 10m x 3m enclosed room with 4 pillars and 6 porous spheres."""
     scene = Scene()
@@ -539,6 +1351,76 @@ def generate_orbit_poses(
         rot = compute_look_at_rotation(eye=pos, target=list(target))
 
         # Apply slight local sensor-frame roll (about +X) & pitch (about +Y) perturbations
+        if max_roll_deg > 0.0 or max_pitch_deg > 0.0:
+            roll_deg = rng.uniform(-max_roll_deg, max_roll_deg) if max_roll_deg > 0.0 else 0.0
+            pitch_deg = rng.uniform(-max_pitch_deg, max_pitch_deg) if max_pitch_deg > 0.0 else 0.0
+            rot = rot @ R.from_euler("xy", [roll_deg, pitch_deg], degrees=True).as_matrix()
+
+        positions.append(pos)
+        rotations.append(rot)
+
+    return np.array(positions), np.array(rotations)
+
+
+def generate_path_poses(
+    num_poses: int = 144,
+    x_start: float = -48.5,
+    x_end: float = 43.2,
+    height: float = 1.4,
+    height_variation: float = 0.38,
+    lateral_sway: float = 0.38,
+    sway_cycles: float = 6.5,
+    max_pitch_deg: float = 6.0,
+    max_roll_deg: float = 6.0,
+    seed: Optional[int] = 42,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Generates sensor poses sampled at equal arc-length intervals along the full
+    winding ~100m forest trail leading up to the cabin, with gentle normal-aligned
+    lateral sway (for cross-track parallax around posts/trunks), Z-height variation,
+    and slight pitch/roll perturbations so vertical LiDAR scan rings interleave cleanly.
+    """
+    rng = np.random.default_rng(seed)
+
+    # Dense polyline for equal arc-length resampling along the curved S-path
+    dense_x = np.linspace(x_start, x_end, 4000)
+    dense_y = np.array([_forest_trail_centerline_y(float(xv)) for xv in dense_x], dtype=np.float64)
+    seg_ds = np.hypot(np.diff(dense_x), np.diff(dense_y))
+    cum_s = np.concatenate([[0.0], np.cumsum(seg_ds)])
+    total_len = float(cum_s[-1])
+
+    target_s = np.linspace(0.0, total_len, num_poses)
+    positions: List[np.ndarray] = []
+    rotations: List[np.ndarray] = []
+
+    for idx, arc_s in enumerate(target_s):
+        frac = float(arc_s / max(total_len, 1e-6))
+        xc = float(np.interp(arc_s, cum_s, dense_x))
+        yc = float(np.interp(arc_s, cum_s, dense_y))
+        _, n = _forest_trail_tangent_normal(xc)
+
+        # Taper lateral sway near the cabin doorway so the sensor arrives centered
+        sway_env = float(np.clip((1.0 - frac) / 0.10, 0.20, 1.0))
+        sway = float(lateral_sway * sway_env * np.sin(2.0 * np.pi * sway_cycles * frac))
+        x = xc + sway * float(n[0])
+        y = yc + sway * float(n[1])
+
+        if height_variation > 0.0:
+            dz = height_variation * (
+                0.65 * np.sin(2.0 * np.pi * 8.0 * frac) + 0.35 * rng.uniform(-1.0, 1.0)
+            )
+        else:
+            dz = 0.0
+        z = max(0.35, float(height + dz))
+
+        pos = np.array([x, y, z], dtype=np.float64)
+        # Look forward ~3.5m along the trail arc toward the cabin
+        look_s = min(arc_s + 3.5, total_len)
+        x_look = float(np.interp(look_s, cum_s, dense_x))
+        y_look = float(np.interp(look_s, cum_s, dense_y))
+        if abs(x_look - x) + abs(y_look - y) < 0.25:
+            x_look, y_look = 46.0, 0.0
+        rot = compute_look_at_rotation(eye=pos, target=[x_look, y_look, height])
+
         if max_roll_deg > 0.0 or max_pitch_deg > 0.0:
             roll_deg = rng.uniform(-max_roll_deg, max_roll_deg) if max_roll_deg > 0.0 else 0.0
             pitch_deg = rng.uniform(-max_pitch_deg, max_pitch_deg) if max_pitch_deg > 0.0 else 0.0
@@ -633,18 +1515,65 @@ def load_scene_from_config(config_path: Path) -> Tuple[Scene, LidarProjectionMod
 
 
 def build_scene(scene_type: str = "forest") -> Scene:
-    """Factory for supported synthetic scenes ('forest' or 'room')."""
+    """Factory for supported synthetic scenes ('forest', 'forest_trail', or 'room')."""
     if scene_type == "forest":
         return build_forest_scene()
+    if scene_type == "forest_trail":
+        return build_forest_trail_scene()
     if scene_type == "room":
         return build_default_room_scene()
-    raise ValueError(f"Unknown scene_type '{scene_type}'. Expected 'forest' or 'room'.")
+    raise ValueError(
+        f"Unknown scene_type '{scene_type}'. Expected 'forest', 'forest_trail', or 'room'."
+    )
+
+
+_WORKER_SCENE: Optional[Scene] = None
+_WORKER_SENSOR: Optional[LidarProjectionModel] = None
+
+
+def _init_pose_worker(scene: Scene, sensor: LidarProjectionModel) -> None:
+    global _WORKER_SCENE, _WORKER_SENSOR
+    _WORKER_SCENE = scene
+    _WORKER_SENSOR = sensor
+
+
+def _trace_pose_worker(
+    task: Tuple[int, np.ndarray, np.ndarray, int, int, Optional[str]]
+) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    i, pos, rot, samples_per_ray, pose_seed, scan_path = task
+    assert _WORKER_SCENE is not None and _WORKER_SENSOR is not None
+    pc = generate_point_cloud(
+        sensor=_WORKER_SENSOR,
+        scene=_WORKER_SCENE,
+        sensor_position=pos,
+        sensor_rotation=rot,
+        method="sample",
+        return_placement="volume",
+        return_misses=True,
+        samples_per_ray=samples_per_ray,
+        random_seed=pose_seed,
+    )
+    rays_o = pc.rays_o.astype(np.float32)
+    rays_d = pc.ray_directions.astype(np.float32)
+    hit_ranges = pc.ranges.astype(np.float32)
+    hit_masks = (pc.probabilities > 0.0).astype(np.float32)
+    if scan_path is not None:
+        np.savez_compressed(
+            scan_path,
+            rays_o=rays_o,
+            rays_d=rays_d,
+            hit_ranges=hit_ranges,
+            hit_masks=hit_masks,
+            sensor_position=pos.astype(np.float32),
+            sensor_rotation=rot.astype(np.float32),
+        )
+    return i, rays_o, rays_d, hit_ranges, hit_masks
 
 
 def generate_dataset(
-    out_dir: Union[str, Path] = "data",
+    out_dir: Optional[Union[str, Path]] = None,
     scene_type: str = "forest",
-    num_poses: int = 48,
+    num_poses: Optional[int] = None,
     samples_per_ray: int = 4,
     orbit_radius: Optional[float] = None,
     orbit_height: float = 1.4,
@@ -657,6 +1586,7 @@ def generate_dataset(
     elev_max: float = 15.0,
     max_range: float = 30.0,
     seed: int = 42,
+    workers: Optional[int] = None,
     save: bool = True,
 ) -> Dict[str, Any]:
     """Generates multi-view synthetic LiDAR scans, optionally saving them to disk."""
@@ -664,13 +1594,20 @@ def generate_dataset(
     if samples_per_ray < 1:
         raise ValueError(f"samples_per_ray must be >= 1, got {samples_per_ray}.")
 
+    if out_dir is None:
+        out_dir = "data_forest_trail" if scene_type == "forest_trail" else "data"
+    if num_poses is None:
+        num_poses = 144 if scene_type == "forest_trail" else 48
+    if workers is None:
+        workers = min(8, os.cpu_count() or 1)
+    workers = max(1, min(int(workers), int(num_poses)))
+
     out_path = Path(out_dir)
     scans_dir = out_path / "scans"
     if save:
         scans_dir.mkdir(parents=True, exist_ok=True)
-
-    if orbit_radius is None:
-        orbit_radius = 2.5 if scene_type == "forest" else 0.5
+        for old_scan in scans_dir.glob("scan_*.npz"):
+            old_scan.unlink()
 
     scene = build_scene(scene_type)
     sensor = LidarProjectionModel(
@@ -680,64 +1617,73 @@ def generate_dataset(
         num_azimuth=num_azimuth,
         max_range=max_range,
     )
-    positions, rotations = generate_orbit_poses(
-        num_poses=num_poses,
-        radius=orbit_radius,
-        height=orbit_height,
-        height_variation=height_variation,
-        max_pitch_deg=max_pitch_deg,
-        max_roll_deg=max_roll_deg,
-        seed=seed,
-    )
+
+    if scene_type == "forest_trail":
+        trajectory_type = "path"
+        positions, rotations = generate_path_poses(
+            num_poses=num_poses,
+            height=orbit_height,
+            height_variation=height_variation,
+            max_pitch_deg=max_pitch_deg,
+            max_roll_deg=max_roll_deg,
+            seed=seed,
+        )
+        arc_len = float(np.sum(np.linalg.norm(np.diff(positions[:, :2], axis=0), axis=1)))
+        traj_desc = (
+            f"path x=[{positions[0, 0]:.1f}m -> {positions[-1, 0]:.1f}m], len~{arc_len:.1f}m"
+        )
+    else:
+        trajectory_type = "orbit"
+        if orbit_radius is None:
+            orbit_radius = 2.5 if scene_type == "forest" else 0.5
+        positions, rotations = generate_orbit_poses(
+            num_poses=num_poses,
+            radius=orbit_radius,
+            height=orbit_height,
+            height_variation=height_variation,
+            max_pitch_deg=max_pitch_deg,
+            max_roll_deg=max_roll_deg,
+            seed=seed,
+        )
+        traj_desc = f"orbit_r={orbit_radius:.2f}m"
 
     dest_msg = f" -> {out_path.resolve()}" if save else " (in-memory)"
     print(
         f"Generating {num_poses} poses x {samples_per_ray} sample(s)/ray of '{scene_type}' scene "
-        f"({len(scene)} primitives, {sensor.total_rays:,} rays/scan, orbit_r={orbit_radius:.2f}m, "
+        f"({len(scene)} primitives, {sensor.total_rays:,} rays/scan, {traj_desc}, "
         f"z={orbit_height:.2f}+/-{height_variation:.2f}m, "
-        f"pitch/roll=+/-{max_pitch_deg:.1f}/{max_roll_deg:.1f}deg){dest_msg}"
+        f"pitch/roll=+/-{max_pitch_deg:.1f}/{max_roll_deg:.1f}deg, workers={workers}){dest_msg}"
     )
 
-    all_rays_o = []
-    all_rays_d = []
-    all_hit_ranges = []
-    all_hit_masks = []
-    all_pose_indices = []
-
-    for i in range(num_poses):
-        pc = generate_point_cloud(
-            sensor=sensor,
-            scene=scene,
-            sensor_position=positions[i],
-            sensor_rotation=rotations[i],
-            method="sample",
-            return_placement="volume",
-            return_misses=True,
-            samples_per_ray=samples_per_ray,
-            random_seed=seed + i,
+    tasks = [
+        (
+            i,
+            positions[i],
+            rotations[i],
+            samples_per_ray,
+            seed + i,
+            str(scans_dir / f"scan_{i:03d}.npz") if save else None,
         )
+        for i in range(num_poses)
+    ]
 
-        rays_o = pc.rays_o.astype(np.float32)
-        rays_d = pc.ray_directions.astype(np.float32)
-        hit_ranges = pc.ranges.astype(np.float32)
-        hit_masks = (pc.probabilities > 0.0).astype(np.float32)
+    if workers > 1:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_pose_worker,
+            initargs=(scene, sensor),
+        ) as ex:
+            pose_results = list(ex.map(_trace_pose_worker, tasks))
+    else:
+        _init_pose_worker(scene, sensor)
+        pose_results = [_trace_pose_worker(t) for t in tasks]
 
-        if save:
-            np.savez_compressed(
-                scans_dir / f"scan_{i:03d}.npz",
-                rays_o=rays_o,
-                rays_d=rays_d,
-                hit_ranges=hit_ranges,
-                hit_masks=hit_masks,
-                sensor_position=positions[i].astype(np.float32),
-                sensor_rotation=rotations[i].astype(np.float32),
-            )
-
-        all_rays_o.append(rays_o)
-        all_rays_d.append(rays_d)
-        all_hit_ranges.append(hit_ranges)
-        all_hit_masks.append(hit_masks)
-        all_pose_indices.append(np.full(len(rays_o), i, dtype=np.int32))
+    pose_results.sort(key=lambda item: item[0])
+    all_rays_o = [r[1] for r in pose_results]
+    all_rays_d = [r[2] for r in pose_results]
+    all_hit_ranges = [r[3] for r in pose_results]
+    all_hit_masks = [r[4] for r in pose_results]
+    all_pose_indices = [np.full(len(r[1]), r[0], dtype=np.int32) for r in pose_results]
 
     rays_o_cat = np.concatenate(all_rays_o, axis=0)
     rays_d_cat = np.concatenate(all_rays_d, axis=0)
@@ -752,6 +1698,7 @@ def generate_dataset(
 
     config = {
         "scene_type": scene_type,
+        "trajectory_type": trajectory_type,
         "num_poses": num_poses,
         "samples_per_ray": samples_per_ray,
         "orbit_radius": orbit_radius,
@@ -759,6 +1706,7 @@ def generate_dataset(
         "height_variation": height_variation,
         "max_pitch_deg": max_pitch_deg,
         "max_roll_deg": max_roll_deg,
+        "path_x_range": [float(positions[0, 0]), float(positions[-1, 0])] if trajectory_type == "path" else None,
         "total_rays": int(len(rays_o_cat)),
         "hit_rate": float(valid_hits.mean()),
         "max_hit_range": max_hit,
@@ -867,17 +1815,27 @@ def load_training_dataset(data_dir: Union[str, Path] = "data") -> Dict[str, Any]
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate synthetic multi-view LiDAR training scans into ./data/"
+        description="Generate synthetic multi-view LiDAR training scans into ./data/ (or ./data_forest_trail/)"
     )
-    parser.add_argument("--out-dir", type=str, default="data", help="Output directory for training scans (default: data)")
+    parser.add_argument(
+        "--out-dir",
+        type=str,
+        default=None,
+        help="Output directory for training scans (default: 'data' for forest/room, 'data_forest_trail' for forest_trail)",
+    )
     parser.add_argument(
         "--scene",
         type=str,
-        choices=["forest", "room"],
+        choices=["forest", "forest_trail", "room"],
         default="forest",
-        help="Synthetic scene preset: 'forest' (cabin + multi-branch trees) or 'room' (legacy 10x10m box) (default: forest)",
+        help="Synthetic scene preset: 'forest' (clearing + cabin), 'forest_trail' (long narrow corridor path to cabin), or 'room' (legacy 10x10m box) (default: forest)",
     )
-    parser.add_argument("--num-poses", type=int, default=48, help="Number of orbiting sensor poses (default: 48)")
+    parser.add_argument(
+        "--num-poses",
+        type=int,
+        default=None,
+        help="Number of sensor poses (default: 144 for forest_trail, 48 for forest/room)",
+    )
     parser.add_argument(
         "--samples-per-ray",
         type=int,
@@ -900,6 +1858,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--elev-max", type=float, default=15.0, help="Maximum elevation angle in degrees (default: 15.0)")
     parser.add_argument("--max-range", type=float, default=30.0, help="Sensor max range in meters (default: 30.0)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for stochastic volumetric sampling (default: 42)")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel CPU worker processes for pose raycasting (default: min(8, cpu_count))",
+    )
     return parser.parse_args()
 
 
@@ -921,6 +1885,7 @@ def main() -> None:
         elev_max=args.elev_max,
         max_range=args.max_range,
         seed=args.seed,
+        workers=args.workers,
         save=True,
     )
 

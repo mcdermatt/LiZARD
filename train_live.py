@@ -242,7 +242,7 @@ const container = document.getElementById('canvas-container');
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0e1117);
 
-const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.05, 200);
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.05, 400);
 camera.up.set(0, 0, 1);
 const DEFAULT_CAM_POS = new THREE.Vector3(10.5, -10.5, 8.8);
 const DEFAULT_CAM_TGT = new THREE.Vector3(0, 0, 1.2);
@@ -2728,7 +2728,19 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
             self.end_headers()
             self.wfile.write(resp)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = None
+    last_err: Optional[OSError] = None
+    for candidate_port in range(port, port + 20):
+        try:
+            server = ThreadingHTTPServer((host, candidate_port), Handler)
+            break
+        except OSError as exc:
+            last_err = exc
+    if server is None:
+        assert last_err is not None
+        raise last_err
+    if server.server_port != port:
+        print(f"Port {port} already in use; bound Live 3D Viewer to port {server.server_port} instead.", flush=True)
     server.daemon_threads = True
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
@@ -2882,6 +2894,11 @@ def main() -> None:
     # 2. Compute tight scene AABB and build model (defaults to HashSCKNetwork)
     mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, args.s_max)
     if args.model == "hash":
+        bbox_bound = max(
+            max(abs(v) for v in mesh_bbox_min),
+            max(abs(v) for v in mesh_bbox_max),
+        )
+        scene_bound = max(float(args.s_max), float(bbox_bound))
         hash_kwargs: Dict[str, Any] = {
             "num_knots": args.num_knots,
             "s_min": 0.1,
@@ -2891,7 +2908,7 @@ def main() -> None:
             "num_rounds": args.num_rounds,
             "cdf_mode": args.cdf_mode,
             "local_cdf": not args.joint_cdf,
-            "scene_bound": args.s_max,
+            "scene_bound": scene_bound,
             "knot_mode": args.knot_mode,
             "udf_grid_res": args.udf_res,
             "udf_active_frac": args.udf_active_frac,
@@ -3022,7 +3039,7 @@ def main() -> None:
     }
     state = LiveServerState(scene_payload=scene_payload, args=args)
     server = start_http_server(state, args.host, args.port)
-    url = f"http://{args.host}:{args.port}"
+    url = f"http://{args.host}:{server.server_port}"
     print(f"\n>>> Live 3D Viewer running at: {url}  (Ctrl+C to stop) <<<\n", flush=True)
     if not args.no_browser:
         webbrowser.open(url)
