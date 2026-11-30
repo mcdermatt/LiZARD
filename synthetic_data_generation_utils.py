@@ -903,16 +903,19 @@ def trace_scene_rays(
     active_orig_idx: List[int] = []
     active_objects: List[SceneObject] = []
     for obj_i, obj in enumerate(scene.objects):
+        bound_center = getattr(obj, "bound_center", getattr(obj, "center", None))
         if isinstance(obj, Sphere):
             bound_r = float(obj.radius)
         elif isinstance(obj, Box):
             bound_r = 0.5 * float(np.linalg.norm(obj.size))
         elif isinstance(obj, Cylinder):
             bound_r = float(np.hypot(obj.radius, 0.5 * obj.height))
+        elif hasattr(obj, "bound_radius") and bound_center is not None:
+            bound_r = float(obj.bound_radius)
         else:
             bound_r = float("inf")
-        if np.isfinite(bound_r):
-            dist = float(np.linalg.norm(obj.center - origin_center))
+        if np.isfinite(bound_r) and bound_center is not None:
+            dist = float(np.linalg.norm(bound_center - origin_center))
             if dist - bound_r > cull_limit:
                 continue
         active_orig_idx.append(obj_i)

@@ -172,6 +172,10 @@ class DeeperSCKNetwork(nn.Module):
 
         # Initial biases
         self._init_custom_biases()
+        self.register_buffer(
+            "s_knots_init",
+            torch.linspace(self.s_min, self.s_max, self.num_knots, dtype=torch.float32),
+        )
 
         total_params = sum(p.numel() for p in self.parameters())
         print(f"Total model parameters: {total_params:,}")
@@ -304,8 +308,7 @@ class DeeperSCKNetwork(nn.Module):
         p_hit = torch.sigmoid(self.ray_drop_head(ray_feat))  # (B, 1)
 
         # 3. Start Round 0 with clean, uniformly spaced candidate knots across [s_min, s_max]
-        s_knots = torch.linspace(self.s_min, self.s_max, self.num_knots, device=ray_o.device)
-        s_knots = s_knots.unsqueeze(0).expand(B, -1)
+        s_knots = self.s_knots_init.unsqueeze(0).expand(B, -1)
 
         outputs = []
         for r in range(self.num_rounds):
@@ -375,77 +378,92 @@ def exact_continuous_cdf_loss(
     c_knots: torch.Tensor,
     hit_range: torch.Tensor,
     s_max: float = 15.0,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    compute_l1: bool = True,
+) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """Computes exact, closed-form continuous L1 (Wasserstein-1) and L2 (CRPS) loss.
 
     Evaluates the continuous integral against the exact step-function target 1_{t >= r*}:
         L_1 = \\int_0^{s_max} |F_spline(t) - 1_{t >= r*}| dt
         L_2 = \\int_0^{s_max} (F_spline(t) - 1_{t >= r*})^2 dt
-    analytically across trapezoids without any discrete evaluation grid or discretization error.
+    analytically across trapezoids without any discrete evaluation grid, sorting, or
+    discretization error.
 
     Args:
         s_knots: Refined knot distances along rays, shape (B, K).
         c_knots: Monotonic return CDF values at knots, shape (B, K).
         hit_range: Ground truth return range r*, shape (B,) or (B, 1).
         s_max: Maximum scene range.
+        compute_l1: If False, skips L1 calculation and returns None for loss_l1.
 
     Returns:
-        loss_l1: Exact continuous L1 error per ray, shape (B,).
+        loss_l1: Exact continuous L1 error per ray, shape (B,) or None if compute_l1=False.
         loss_l2: Exact continuous L2 error per ray, shape (B,).
     """
     B, K = s_knots.shape
     device = s_knots.device
+    dtype = torch.float32
+
+    s_knots_f = s_knots.to(dtype)
+    c_knots_f = c_knots.to(dtype)
 
     # Boundary knots: (0, 0) and (s_max, c_max)
-    s_0 = torch.zeros(B, 1, device=device)
-    c_0 = torch.zeros(B, 1, device=device)
-    s_end = torch.full((B, 1), s_max, device=device)
-    c_end = c_knots[:, -1:]
+    s_0 = torch.zeros(B, 1, device=device, dtype=dtype)
+    c_0 = torch.zeros(B, 1, device=device, dtype=dtype)
+    s_end = torch.full((B, 1), s_max, device=device, dtype=dtype)
+    c_end = c_knots_f[:, -1:]
 
-    s_all = torch.cat([s_0, s_knots, s_end], dim=-1)  # (B, K+2)
-    c_all = torch.cat([c_0, c_knots, c_end], dim=-1)  # (B, K+2)
+    s_all = torch.cat([s_0, s_knots_f, s_end], dim=-1)  # (B, K+2)
+    c_all = torch.cat([c_0, c_knots_f, c_end], dim=-1)  # (B, K+2)
 
-    r = hit_range.view(B, 1).clamp(0.0, s_max)
+    r = hit_range.to(dtype).view(B, 1).clamp(0.0, s_max)
 
-    # Insert r* into the knot sequence
+    # Locate the single interval j_hit = idx - 1 containing r*
     idx = torch.searchsorted(s_all.contiguous(), r.contiguous(), right=True)
     idx = torch.clamp(idx, 1, K + 1)
+    j_hit = idx - 1  # (B, 1) in [0, K]
 
-    s_left = torch.gather(s_all, 1, idx - 1)
+    s_left = torch.gather(s_all, 1, j_hit)
     s_right = torch.gather(s_all, 1, idx)
-    c_left = torch.gather(c_all, 1, idx - 1)
+    c_left = torch.gather(c_all, 1, j_hit)
     c_right = torch.gather(c_all, 1, idx)
 
     denom = torch.clamp(s_right - s_left, min=1e-5)
     alpha = torch.clamp((r - s_left) / denom, 0.0, 1.0)
-    c_r = c_left + alpha * (c_right - c_left)
+    c_r_val = c_left + alpha * (c_right - c_left)
 
-    s_aug = torch.cat([s_all, r], dim=-1)
-    c_aug = torch.cat([c_all, c_r], dim=-1)
-
-    s_sorted, sort_idx = torch.sort(s_aug, dim=-1)
-    c_sorted = torch.gather(c_aug, -1, sort_idx)
-
-    s_l = s_sorted[:, :-1]
-    s_r = s_sorted[:, 1:]
-    c_l = c_sorted[:, :-1]
-    c_r = c_sorted[:, 1:]
-
+    # Vectorized integration over all K+1 unsplit intervals (masking out j_hit)
+    s_l = s_all[:, :-1]  # (B, K+1)
+    s_r = s_all[:, 1:]
+    c_l = c_all[:, :-1]
+    c_r = c_all[:, 1:]
     ds = s_r - s_l
-    mid_s = 0.5 * (s_l + s_r)
-    is_after = (mid_s >= r).float()
 
-    # Exact L1 area (Wasserstein-1 / Earth Mover's Distance)
-    area_before = ds * 0.5 * (c_l + c_r)
-    area_after = ds * 0.5 * ((1.0 - c_l) + (1.0 - c_r))
-    loss_l1 = torch.sum((1.0 - is_after) * area_before + is_after * area_after, dim=-1)
+    j_range = torch.arange(K + 1, device=device).unsqueeze(0)
+    is_before = (j_range < j_hit).to(dtype)
+    is_after = (j_range > j_hit).to(dtype)
 
-    # Exact L2 integral (Continuous Ranked Probability Score / CRPS)
     e_l = 1.0 - c_l
     e_r = 1.0 - c_r
-    l2_before = (ds / 3.0) * (c_l**2 + c_l * c_r + c_r**2)
-    l2_after = (ds / 3.0) * (e_l**2 + e_l * e_r + e_r**2)
-    loss_l2 = torch.sum((1.0 - is_after) * l2_before + is_after * l2_after, dim=-1)
+    l2_before = (ds / 3.0) * (c_l * c_l + c_l * c_r + c_r * c_r)
+    l2_after = (ds / 3.0) * (e_l * e_l + e_l * e_r + e_r * e_r)
+
+    # Split interval j_hit at r*: [s_left, r] (target 0) and [r, s_right] (target 1)
+    ds_1 = r - s_left
+    ds_2 = s_right - r
+    e_r_val = 1.0 - c_r_val
+    e_right = 1.0 - c_right
+    l2_hit = (
+        (ds_1 / 3.0) * (c_left * c_left + c_left * c_r_val + c_r_val * c_r_val)
+        + (ds_2 / 3.0) * (e_r_val * e_r_val + e_r_val * e_right + e_right * e_right)
+    )
+    loss_l2 = torch.sum(is_before * l2_before + is_after * l2_after, dim=-1) + l2_hit.squeeze(-1)
+
+    loss_l1: Optional[torch.Tensor] = None
+    if compute_l1:
+        area_before = ds * 0.5 * (c_l + c_r)
+        area_after = ds * 0.5 * (e_l + e_r)
+        l1_hit = ds_1 * 0.5 * (c_left + c_r_val) + ds_2 * 0.5 * (e_r_val + e_right)
+        loss_l1 = torch.sum(is_before * area_before + is_after * area_after, dim=-1) + l1_hit.squeeze(-1)
 
     return loss_l1, loss_l2
 
@@ -518,7 +536,7 @@ def compute_sck_loss(
         r = hit_range.view(-1).to(device)
         for i, ((s_round, c_round), w) in enumerate(zip(round_outputs, weights)):
             l1_per_ray, l2_per_ray = exact_continuous_cdf_loss(
-                s_round, c_round, r, s_max=s_max
+                s_round, c_round, r, s_max=s_max, compute_l1=return_metrics
             )
             if mask is not None:
                 l2_round = (l2_per_ray * mask).sum() / n_hits
@@ -568,8 +586,8 @@ def compute_sck_loss(
 
     # PLiNK ray-drop classification loss (BCE)
     if p_hit is not None and hit_mask is not None:
-        p_hit_flat = p_hit.view(-1)
-        hit_mask_flat = hit_mask.view(-1).float().to(p_hit.device)
+        p_hit_flat = p_hit.float().view(-1)
+        hit_mask_flat = hit_mask.float().view(-1).to(p_hit.device)
         loss_raydrop = F.binary_cross_entropy(p_hit_flat, hit_mask_flat)
         total_loss = total_loss + lambda_raydrop * loss_raydrop
         if return_metrics:
@@ -736,6 +754,7 @@ class GPURayBatcher:
         gt_cdfs: Optional[Union[np.ndarray, torch.Tensor]] = None,
         batch_size: int = 1024,
         shuffle: bool = True,
+        drop_last: bool = False,
         device: Optional[Union[str, torch.device]] = None,
     ):
         if device is None:
@@ -763,8 +782,11 @@ class GPURayBatcher:
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.N = self.rays_o.shape[0]
+        self.drop_last = bool(drop_last) and (self.N >= self.batch_size)
 
     def __len__(self) -> int:
+        if self.drop_last:
+            return self.N // self.batch_size
         return (self.N + self.batch_size - 1) // self.batch_size
 
     def __iter__(self):
@@ -788,7 +810,8 @@ class GPURayBatcher:
             hit_masks = self.hit_masks
             gt_cdfs = self.gt_cdfs
 
-        for i in range(0, self.N, self.batch_size):
+        limit = (self.N // self.batch_size) * self.batch_size if self.drop_last else self.N
+        for i in range(0, limit, self.batch_size):
             batch = {
                 "ray_o": rays_o[i : i + self.batch_size],
                 "ray_d": rays_d[i : i + self.batch_size],
@@ -1116,7 +1139,7 @@ def generate_point_cloud_from_network(
     threshold: float = 0.5,
     non_return_threshold: float = 0.5,
     ray_drop_threshold: Optional[float] = None,
-    batch_size: int = 1024,
+    batch_size: int = 16384,
     device: Optional[torch.device] = None,
     verbose: bool = False,
 ) -> Any:

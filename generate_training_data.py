@@ -1464,6 +1464,8 @@ def serialize_scene(scene: Scene) -> List[Dict[str, Any]]:
                 "radius": obj.radius,
                 "density": obj.density,
             })
+        elif hasattr(obj, "to_dict"):
+            items.append(obj.to_dict())
     return items
 
 
@@ -1472,6 +1474,7 @@ def load_scene_from_config(config_path: Path) -> Tuple[Scene, LidarProjectionMod
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
 
     scene = Scene()
+    ext_prims = None
     for item in cfg.get("scene_objects", []):
         kind = item["type"]
         if kind == "box":
@@ -1499,6 +1502,57 @@ def load_scene_from_config(config_path: Path) -> Tuple[Scene, LidarProjectionMod
                 density=item["density"],
                 name=item.get("name"),
             )
+        elif kind in ("cone", "ellipsoid", "wedge", "mesh"):
+            if ext_prims is None:
+                from assets.primitives import Cone, Ellipsoid, TriangleMesh, Wedge
+                ext_prims = (Cone, Ellipsoid, Wedge, TriangleMesh)
+            ConeCls, EllipsoidCls, WedgeCls, MeshCls = ext_prims
+            if kind == "cone":
+                scene.add_object(
+                    ConeCls(
+                        center=item["center"],
+                        radius_bottom=item["radius_bottom"],
+                        radius_top=item.get("radius_top", 0.0),
+                        height=item["height"],
+                        density=item["density"],
+                        axis=item.get("axis", [0.0, 0.0, 1.0]),
+                        has_caps=item.get("has_caps", True),
+                        name=item.get("name"),
+                    )
+                )
+            elif kind == "ellipsoid":
+                scene.add_object(
+                    EllipsoidCls(
+                        center=item["center"],
+                        radii=item["radii"],
+                        density=item["density"],
+                        rotation=item.get("rotation"),
+                        name=item.get("name"),
+                    )
+                )
+            elif kind == "wedge":
+                scene.add_object(
+                    WedgeCls(
+                        center=item["center"],
+                        size=item["size"],
+                        density=item["density"],
+                        rotation=item.get("rotation"),
+                        profile=item.get("profile", "gable"),
+                        name=item.get("name"),
+                    )
+                )
+            elif kind == "mesh":
+                scene.add_object(
+                    MeshCls(
+                        mesh_path=item["mesh_path"],
+                        center=item["center"],
+                        scale=item.get("scale", 1.0),
+                        rotation=item.get("rotation"),
+                        density=item["density"],
+                        shell_thickness=item.get("shell_thickness", 0.0),
+                        name=item.get("name"),
+                    )
+                )
 
     s_cfg = cfg["sensor"]
     sensor = LidarProjectionModel(

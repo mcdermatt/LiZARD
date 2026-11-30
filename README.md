@@ -3,6 +3,8 @@ Exploring LiDAR-Based Neural Hazard Fields
 
 ## TODO:
 
+* break up marching cubes into smaller per scene chunks
+
 * anchor view and look direction wrt nodes, make knots be treated as factors, alowwing online correcton of poses in training data
 
 * incorporate density into total hashmap visualiztion

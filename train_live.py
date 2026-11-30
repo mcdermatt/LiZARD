@@ -19,6 +19,7 @@ Usage:
 """
 
 import argparse
+import inspect
 import json
 import logging
 import math
@@ -131,6 +132,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     <div class="stat"><div class="stat-label">Loss</div><div class="stat-value" id="st-loss">--</div></div>
     <div class="stat"><div class="stat-label">Throughput</div><div class="stat-value" id="st-rps">--</div></div>
     <div class="stat"><div class="stat-label">Rendered Pts</div><div class="stat-value" id="st-pts">0</div></div>
+    <div class="stat" style="grid-column: span 2;"><div class="stat-label">Scene Memory</div><div class="stat-value" id="st-mem">--</div></div>
   </div>
   <canvas id="loss-canvas" width="280" height="64"></canvas>
   <div class="controls">
@@ -181,6 +183,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
           <option value="256">256&sup3; (KnotFlow)</option>
           <option value="384">384&sup3; (KnotFlow Ultra)</option>
           <option value="512">512&sup3; (KnotFlow Max)</option>
+          <option value="1024">1024&sup3; (KnotFlow Extreme)</option>
         </select>
       </div>
     </div>
@@ -228,7 +231,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <div class="cbar-labels"><span id="cbar-min">0.0</span><span id="cbar-mid">Range (m)</span><span id="cbar-max">15.0</span></div>
     </div>
   </div>
-  <div class="footer-hint">Left-drag: Orbit &bull; Right-drag: Pan &bull; Scroll: Zoom</div>
+  <div class="footer-hint">Left-drag: Orbit &bull; Right-drag: Pan &bull; Scroll: Zoom &bull; Arrows: Fly (Shift: Fast)</div>
 </div>
 
 <script type="module">
@@ -242,7 +245,7 @@ const container = document.getElementById('canvas-container');
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0e1117);
 
-const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.05, 400);
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.05, 900);
 camera.up.set(0, 0, 1);
 const DEFAULT_CAM_POS = new THREE.Vector3(10.5, -10.5, 8.8);
 const DEFAULT_CAM_TGT = new THREE.Vector3(0, 0, 1.2);
@@ -820,6 +823,8 @@ async function loadScene() {
     }
     if (data.s_max) currentSMax = data.s_max;
     if (data.model) document.getElementById('hud-title').textContent = `LiZARD Live (${data.model.toUpperCase()} SCK)`;
+    if (data.model_mem_str) document.getElementById('st-mem').textContent = data.model_mem_str;
+    else if (data.model_mem_mb !== undefined) document.getElementById('st-mem').textContent = `${data.model_mem_mb.toFixed(2)} MB`;
     if (data.no_gt_scene) gtMode = 'off';
     else if (data.gt_style) gtMode = data.gt_style;
     if (data.point_style) {
@@ -863,26 +868,71 @@ async function loadScene() {
     }
     applyGtMode();
 
+    const meshLib = data.mesh_library || {};
+    const meshGeomCache = {};
+    function getMeshGeom(meshPath) {
+      if (meshGeomCache[meshPath]) return meshGeomCache[meshPath];
+      const entry = meshLib[meshPath];
+      if (!entry) return null;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(entry.verts, 3));
+      g.setIndex(entry.faces);
+      g.computeVertexNormals();
+      meshGeomCache[meshPath] = g;
+      return g;
+    }
+    function buildWedgeGeom(size, profile) {
+      const hx = size[0] * 0.5, hy = size[1] * 0.5, hz = size[2] * 0.5;
+      let v;
+      if (profile === 'ramp') {
+        v = [
+          -hx, -hy, -hz,   hx, -hy, -hz,  -hx, -hy,  hz,
+          -hx,  hy, -hz,   hx,  hy, -hz,  -hx,  hy,  hz,
+        ];
+      } else {
+        v = [
+          -hx, -hy, -hz,  -hx,  hy, -hz,  -hx, 0,  hz,
+           hx, -hy, -hz,   hx,  hy, -hz,   hx, 0,  hz,
+        ];
+      }
+      const idx = [
+        0, 1, 2,  3, 5, 4,
+        0, 3, 4,  0, 4, 1,
+        1, 4, 5,  1, 5, 2,
+        2, 5, 3,  2, 3, 0,
+      ];
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+      g.setIndex(idx);
+      g.computeVertexNormals();
+      return g;
+    }
+
     const palette = [0x4ea8de, 0x56cfe1, 0x64dfdf, 0x80ffdb, 0xf77f00, 0xfcbf49, 0xe63946, 0xa8dadc];
     (data.scene_objects || []).forEach((obj, idx) => {
       const name = (obj.name || '').toLowerCase();
       const isFoliage =
         name.includes('foliage') || name.includes('crown') || name.includes('leaf') ||
         name.includes('leaves') || name.includes('canopy') || name.includes('bush') ||
-        name.includes('shrub');
-      const isWood = name.includes('trunk') || name.includes('branch') || name.includes('log');
+        name.includes('shrub') || name.includes('hedge') || name.includes('pine_foliage');
+      const isWood = name.includes('trunk') || name.includes('branch') || name.includes('log') || name.includes('picket');
       const isFenceMesh = name.includes('fence_mesh');
       const isFenceMetal = name.includes('fence_') && !isFenceMesh;
-      const isWindow = name.includes('window');
-      const isWall = obj.density >= 50 && !isWood && !isFenceMetal;
+      const isWindow = name.includes('window') || name.includes('glass');
+      const isVehicle =
+        (name.includes('sedan') || name.includes('pickup') || name.includes('suv') || name.includes('reboot_van')) && !isWindow;
+      const isRoof = name.includes('roof') || name.includes('gable');
+      const isWall = obj.density >= 50 && !isWood && !isFenceMetal && !isVehicle && !isRoof;
 
       let color = palette[idx % palette.length];
       let opacity = 0.28;
       if (isFoliage) { color = 0x22c55e; opacity = 0.26; }
-      else if (isWood) { color = 0x8b5a2b; opacity = 0.24; }
+      else if (isWood) { color = 0x8b5a2b; opacity = 0.26; }
       else if (isFenceMesh) { color = 0x94a3b8; opacity = 0.22; }
       else if (isFenceMetal) { color = 0x64748b; opacity = 0.55; }
-      else if (isWindow) { color = 0x38bdf8; opacity = 0.20; }
+      else if (isWindow) { color = 0x38bdf8; opacity = 0.22; }
+      else if (isVehicle) { color = name.includes('reboot') ? 0x3b82f6 : 0xef4444; opacity = 0.34; }
+      else if (isRoof) { color = 0x9a5b3c; opacity = 0.16; }
       else if (isWall) { color = 0x4b5c73; opacity = 0.10; }
 
       const mat = new THREE.MeshStandardMaterial({
@@ -892,7 +942,7 @@ async function loadScene() {
         roughness: isWall ? 0.7 : 0.28,
         metalness: 0.05,
         depthWrite: false,
-        side: isWall ? THREE.DoubleSide : THREE.FrontSide,
+        side: (isWall || isWindow) ? THREE.DoubleSide : THREE.FrontSide,
       });
       const edgeMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: isWall ? 0.25 : 0.42 });
 
@@ -900,9 +950,17 @@ async function loadScene() {
       if (obj.type === 'box') {
         geom = new THREE.BoxGeometry(obj.size[0], obj.size[1], obj.size[2]);
       } else if (obj.type === 'sphere') {
-        geom = new THREE.SphereGeometry(obj.radius, 32, 24);
+        geom = new THREE.SphereGeometry(obj.radius, 24, 18);
       } else if (obj.type === 'cylinder') {
-        geom = new THREE.CylinderGeometry(obj.radius, obj.radius, obj.height, 32);
+        geom = new THREE.CylinderGeometry(obj.radius, obj.radius, obj.height, 24);
+      } else if (obj.type === 'cone') {
+        geom = new THREE.CylinderGeometry(obj.radius_top || 0.0, obj.radius_bottom, obj.height, 20);
+      } else if (obj.type === 'ellipsoid') {
+        geom = new THREE.SphereGeometry(1.0, 20, 14);
+      } else if (obj.type === 'wedge') {
+        geom = buildWedgeGeom(obj.size, obj.profile || 'gable');
+      } else if (obj.type === 'mesh') {
+        geom = getMeshGeom(obj.mesh_path);
       }
       if (!geom) return;
 
@@ -912,12 +970,21 @@ async function loadScene() {
       const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geom, 18), edgeMat);
       edges.position.set(...obj.center);
 
-      if (obj.type === 'cylinder') {
+      if (obj.type === 'ellipsoid' && obj.radii) {
+        mesh.scale.set(...obj.radii);
+        edges.scale.set(...obj.radii);
+      } else if (obj.type === 'mesh' && obj.scale) {
+        const sc = Array.isArray(obj.scale) ? obj.scale : [obj.scale, obj.scale, obj.scale];
+        mesh.scale.set(...sc);
+        edges.scale.set(...sc);
+      }
+
+      if (obj.type === 'cylinder' || obj.type === 'cone') {
         const axis = new THREE.Vector3(...(obj.axis || [0, 0, 1])).normalize();
         const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
         mesh.quaternion.copy(q);
         edges.quaternion.copy(q);
-      } else if (obj.type === 'box' && obj.rotation) {
+      } else if ((obj.type === 'box' || obj.type === 'ellipsoid' || obj.type === 'wedge' || obj.type === 'mesh') && obj.rotation) {
         const r = obj.rotation;
         const m4 = new THREE.Matrix4().set(
           r[0][0], r[0][1], r[0][2], 0,
@@ -1189,8 +1256,16 @@ document.getElementById('btn-cam').addEventListener('click', () => {
 
 const GEOM_CYCLE = ['patches', 'mesh', 'mesh+patches', 'spheres', 'points'];
 const GT_CYCLE = ['transparent', 'both', 'wireframe', 'off'];
+const keysDown = new Set();
+window.addEventListener('blur', () => keysDown.clear());
+window.addEventListener('keyup', (e) => keysDown.delete(e.key));
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Shift') {
+    if (e.key.startsWith('Arrow')) e.preventDefault();
+    keysDown.add(e.key);
+    return;
+  }
   const k = e.key.toLowerCase();
   if (k === ' ' || k === 'p') { e.preventDefault(); sendControl('toggle_pause'); }
   else if (k === 'r') sendControl('reset');
@@ -1214,8 +1289,33 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
+const _flyFwd = new THREE.Vector3();
+const _flyRight = new THREE.Vector3();
+const _flyDelta = new THREE.Vector3();
+let _lastFrameTime = performance.now();
+
 function animate() {
   requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - _lastFrameTime) * 0.001);
+  _lastFrameTime = now;
+
+  if (keysDown.size > 0) {
+    const fwdInput = (keysDown.has('ArrowUp') ? 1 : 0) - (keysDown.has('ArrowDown') ? 1 : 0);
+    const strafeInput = (keysDown.has('ArrowRight') ? 1 : 0) - (keysDown.has('ArrowLeft') ? 1 : 0);
+    if (fwdInput !== 0 || strafeInput !== 0) {
+      const speed = (keysDown.has('Shift') ? 14.0 : 5.5) * dt;
+      camera.getWorldDirection(_flyFwd).normalize();
+      _flyRight.crossVectors(_flyFwd, camera.up).normalize();
+      _flyDelta.set(0, 0, 0);
+      if (fwdInput !== 0) _flyDelta.addScaledVector(_flyFwd, fwdInput);
+      if (strafeInput !== 0) _flyDelta.addScaledVector(_flyRight, strafeInput);
+      _flyDelta.normalize().multiplyScalar(speed);
+      camera.position.add(_flyDelta);
+      controls.target.add(_flyDelta);
+    }
+  }
+
   controls.update();
   renderer.render(scene, camera);
 }
@@ -1492,18 +1592,24 @@ def compute_scene_bbox(
     for o in objs:
         c = np.asarray(o["center"], dtype=np.float64)
         kind = o["type"]
-        if kind == "box":
+        if kind in ("box", "wedge"):
             half = np.asarray(o["size"], dtype=np.float64) * 0.5
         elif kind == "sphere":
             half = np.full(3, float(o["radius"]))
-        elif kind == "cylinder":
-            r = float(o["radius"])
+        elif kind == "ellipsoid":
+            half = np.full(3, float(np.max(o["radii"])))
+        elif kind in ("cylinder", "cone"):
+            r = float(o["radius"]) if kind == "cylinder" else float(max(o["radius_bottom"], o.get("radius_top", 0.0)))
             hh = float(o["height"]) * 0.5
             axis = np.asarray(o.get("axis", [0.0, 0.0, 1.0]), dtype=np.float64)
             axis_norm = np.linalg.norm(axis)
             axis = axis / axis_norm if axis_norm > 1e-9 else np.array([0.0, 0.0, 1.0])
-            # Exact axis-aligned bounding box half-extents for an arbitrarily oriented cylinder
+            # Exact axis-aligned bounding box half-extents for an arbitrarily oriented cylinder/cone
             half = hh * np.abs(axis) + r * np.sqrt(np.maximum(0.0, 1.0 - axis * axis))
+        elif kind == "mesh" and "aabb_min" in o and "aabb_max" in o:
+            lo = np.minimum(lo, np.asarray(o["aabb_min"], dtype=np.float64))
+            hi = np.maximum(hi, np.asarray(o["aabb_max"], dtype=np.float64))
+            continue
         else:
             continue
         lo = np.minimum(lo, c - half)
@@ -2712,7 +2818,7 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
                     if "mask_unobserved" in payload:
                         state.mask_unobserved = bool(payload["mask_unobserved"])
                     if "grid_res" in payload:
-                        state.mesh_res = max(32, min(512, int(payload["grid_res"])))
+                        state.mesh_res = max(32, min(1024, int(payload["grid_res"])))
                 state.mesh_dirty_event.set()
                 state.rerender_event.set()
             elif cmd == "set_unobs":
@@ -2783,22 +2889,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--data-dir", type=str, default="data", help="Directory containing training_scans.npz / scans/ (default: data)")
     parser.add_argument("--model", type=str, choices=["hash", "fourier"], default="hash", help="Model architecture (default: hash)")
-    parser.add_argument("--epochs", type=int, default=10, help="Number of training epochs (default: 30)")
+    parser.add_argument("--epochs", type=int, default=30, help="Number of training epochs (default: 30)")
     parser.add_argument(
         "--vis-every",
         type=float,
         default=0.25,
         help="Epochs between visual updates; supports floats < 1.0 for sub-epoch updates (default: 0.25)",
     )
-    parser.add_argument("--batch-size", type=int, default=None, help="Batch size (default: 2048 for hash, 1024 for fourier)")
-    parser.add_argument("--s-max", type=float, default=15.0, help="Max ray range in meters (default: 15.0)")
-    parser.add_argument("--num-knots", type=int, default=None, help="Number of spline knots K per ray (default: 24 for udf, 32 for shift/fourier)")
-    parser.add_argument("--num-rounds", type=int, default=None, help="Self-conditioning rounds R (default: 1 for udf, 2 for shift, 3 for fourier)")
-    parser.add_argument("--hidden-dim", type=int, default=None, help="MLP hidden dim (default: 64 for hash, 256 for fourier)")
-    parser.add_argument("--cdf-mode", type=str, choices=["softmax", "hazard"], default="softmax", help="CDF parameterization (default: softmax)")
-    parser.add_argument("--knot-mode", type=str, choices=["shift", "udf"], default="shift", help="(Hash model) Knot placement: 'shift' (learned SCK flow) or 'udf' (Coarse 3D UDF multi-band walker)")
-    parser.add_argument("--udf-res", type=int, default=128, help="(UDF mode) Coarse 3D UDF grid resolution along longest axis (default: 128)")
-    parser.add_argument("--udf-active-frac", type=float, default=0.75, help="(UDF mode) Fraction of interior knots placed in active bands (default: 0.75)")
+    parser.add_argument("--batch-size", type=int, default=None, help="Batch size (default: 16384 for hash, 1024 for fourier)")
+    parser.add_argument("--s-max", type=float, default=None, help="Max ray range in meters (default: from model)")
+    parser.add_argument("--num-knots", type=int, default=None, help="Number of spline knots K per ray (default: from model)")
+    parser.add_argument("--num-rounds", type=int, default=None, help="Self-conditioning rounds R (default: from model)")
+    parser.add_argument("--hidden-dim", type=int, default=None, help="MLP hidden dim (default: from model)")
+    parser.add_argument("--cdf-mode", type=str, choices=["softmax", "hazard"], default=None, help="CDF parameterization (default: from model)")
+    parser.add_argument("--knot-mode", type=str, choices=["shift", "udf"], default=None, help="(Hash model) Knot placement: 'udf' or 'shift' (default: from HashSCKNetwork)")
+    parser.add_argument("--udf-res", type=int, default=None, help="(UDF mode) Coarse 3D UDF grid resolution along longest axis (default: from HashSCKNetwork)")
+    parser.add_argument("--udf-active-frac", type=float, default=None, help="(UDF mode) Fraction of interior knots placed in active bands (default: from HashSCKNetwork)")
     parser.add_argument("--udf-band-radius", type=float, default=None, help="(UDF mode) Active band half-width in meters (default: 1.05 * voxel_diag)")
     parser.add_argument("--udf-online", action="store_true", help="(UDF mode) Build coarse UDF incrementally online during Epoch 0 instead of upfront")
     parser.add_argument("--joint-cdf", action="store_true", help="(Hash model) Condition CDF head on ray_feat instead of pure 3D local readout")
@@ -2818,6 +2924,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reg-every", type=int, default=None, help="(Hash model) Regularization cadence for curvature + fine hash L2 (default: from HashSCKNetwork, 1 = every step)")
     parser.add_argument("--origin-slide", action="store_true", help="Enable vectorized GPU origin-sliding augmentation")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile (adds one-time JIT compile at Epoch 1, ~19%% faster after)")
+    parser.add_argument("--amp", action="store_true", default=True, help="Enable BF16 mixed precision for MLP forward/backward on Ampere+ GPUs (default: enabled)")
+    parser.add_argument("--no-amp", action="store_true", help="Disable BF16 mixed precision")
 
     # Viewer & server options
     parser.add_argument("--host", type=str, default="127.0.0.1", help="HTTP server bind address (default: 127.0.0.1; use 0.0.0.0 for LAN)")
@@ -2851,19 +2959,18 @@ def main() -> None:
         raise ValueError("--vis-every must be strictly positive (e.g. 0.25 or 1.0).")
 
     if args.batch_size is None:
-        args.batch_size = 4096 if args.model == "hash" else 1024
-    if args.num_knots is None:
-        args.num_knots = 24 if (args.model == "hash" and args.knot_mode == "udf") else 32
-    if args.num_rounds is None:
-        if args.model == "hash":
-            args.num_rounds = 1 if args.knot_mode == "udf" else 2
-        else:
-            args.num_rounds = 3
-    if args.hidden_dim is None:
-        args.hidden_dim = 64 if args.model == "hash" else 256
+        args.batch_size = 16384 if args.model == "hash" else 1024
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""), flush=True)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_enabled = bool(args.amp and not args.no_amp and device.type == "cuda" and torch.cuda.is_bf16_supported())
+    print(
+        f"Device: {device}"
+        + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else "")
+        + (" [BF16 AMP]" if amp_enabled else ""),
+        flush=True,
+    )
 
     # 1. Load training data from ./data/
     data_dir = Path(args.data_dir)
@@ -2881,6 +2988,7 @@ def main() -> None:
         hit_masks=hit_masks,
         batch_size=args.batch_size,
         shuffle=True,
+        drop_last=True,
         device=device,
     )
     steps_per_epoch = max(1, len(dataloader))
@@ -2892,48 +3000,53 @@ def main() -> None:
     )
 
     # 2. Compute tight scene AABB and build model (defaults to HashSCKNetwork)
-    mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, args.s_max)
+    model_cls = HashSCKNetwork if args.model == "hash" else DeeperSCKNetwork
+    eff_s_max = (
+        float(args.s_max)
+        if args.s_max is not None
+        else float(inspect.signature(model_cls.__init__).parameters["s_max"].default)
+    )
+    mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, eff_s_max)
     if args.model == "hash":
         bbox_bound = max(
             max(abs(v) for v in mesh_bbox_min),
             max(abs(v) for v in mesh_bbox_max),
         )
-        scene_bound = max(float(args.s_max), float(bbox_bound))
+        scene_bound = max(eff_s_max, float(bbox_bound))
         hash_kwargs: Dict[str, Any] = {
+            "scene_bound": scene_bound,
+            "udf_bbox_min": mesh_bbox_min,
+            "udf_bbox_max": mesh_bbox_max,
+        }
+        optional_hash_args = {
             "num_knots": args.num_knots,
-            "s_min": 0.1,
             "s_max": args.s_max,
             "hidden_dim": args.hidden_dim,
-            "num_hidden_blocks": 1,
             "num_rounds": args.num_rounds,
             "cdf_mode": args.cdf_mode,
-            "local_cdf": not args.joint_cdf,
-            "scene_bound": scene_bound,
             "knot_mode": args.knot_mode,
             "udf_grid_res": args.udf_res,
             "udf_active_frac": args.udf_active_frac,
             "udf_band_radius": args.udf_band_radius,
-            "udf_bbox_min": mesh_bbox_min,
-            "udf_bbox_max": mesh_bbox_max,
+            "ctf_start_levels": args.ctf_start_levels,
+            "ctf_end_frac": args.ctf_end_frac,
+            "lambda_curv": args.lambda_curv,
+            "curv_samples": args.curv_samples,
+            "lambda_hash_l2": args.lambda_hash_l2,
+            "reg_every": args.reg_every,
         }
+        for k, v in optional_hash_args.items():
+            if v is not None:
+                hash_kwargs[k] = v
+        if args.joint_cdf:
+            hash_kwargs["local_cdf"] = False
         if args.shared_shift_grid:
             hash_kwargs["separate_shift_grid"] = False
         if args.no_coarse_to_fine:
             hash_kwargs["coarse_to_fine"] = False
-        if args.ctf_start_levels is not None:
-            hash_kwargs["ctf_start_levels"] = args.ctf_start_levels
-        if args.ctf_end_frac is not None:
-            hash_kwargs["ctf_end_frac"] = args.ctf_end_frac
-        if args.lambda_curv is not None:
-            hash_kwargs["lambda_curv"] = args.lambda_curv
-        if args.curv_samples is not None:
-            hash_kwargs["curv_samples"] = args.curv_samples
-        if args.lambda_hash_l2 is not None:
-            hash_kwargs["lambda_hash_l2"] = args.lambda_hash_l2
-        if args.reg_every is not None:
-            hash_kwargs["reg_every"] = args.reg_every
         model: torch.nn.Module = HashSCKNetwork(**hash_kwargs).to(device)
-        if args.knot_mode == "udf" and not args.udf_online:
+        args.s_max = float(model.s_max)
+        if model.knot_mode == "udf" and not args.udf_online:
             if device.type == "cuda":
                 torch.cuda.synchronize()
             t_udf = time.perf_counter()
@@ -2944,23 +3057,35 @@ def main() -> None:
                 torch.cuda.synchronize()
             print(
                 f"Built CoarseUDFGrid in {(time.perf_counter() - t_udf) * 1000.0:.2f} ms "
-                f"({occ_frac * 100.0:.2f}% occupied voxels, K={args.num_knots}, R=1)",
+                f"({occ_frac * 100.0:.2f}% occupied voxels, K={model.num_knots}, R={model.num_rounds})",
                 flush=True,
             )
     else:
-        model = DeeperSCKNetwork(
-            num_knots=args.num_knots,
-            s_min=0.1,
-            s_max=args.s_max,
-            hidden_dim=args.hidden_dim,
-            num_hidden_blocks=2,
-            num_rounds=args.num_rounds,
-            cdf_mode=args.cdf_mode,
-        ).to(device)
+        fourier_kwargs: Dict[str, Any] = {
+            "num_hidden_blocks": 2,
+        }
+        for k, v in {
+            "num_knots": args.num_knots,
+            "s_max": args.s_max,
+            "hidden_dim": args.hidden_dim,
+            "num_rounds": args.num_rounds,
+            "cdf_mode": args.cdf_mode,
+        }.items():
+            if v is not None:
+                fourier_kwargs[k] = v
+        model = DeeperSCKNetwork(**fourier_kwargs).to(device)
+        args.s_max = float(model.s_max)
 
     if args.compile:
-        print("Wrapping model with torch.compile() (first step incurs one-time JIT compile)...", flush=True)
+        print("Wrapping model & loss with torch.compile() (first step incurs one-time JIT compile)...", flush=True)
         model = torch.compile(model)
+        hash_loss_fn = torch.compile(compute_hash_sck_loss)
+        curv_loss_fn = torch.compile(compute_3d_curvature_loss)
+        sck_loss_fn = torch.compile(compute_sck_loss)
+    else:
+        hash_loss_fn = compute_hash_sck_loss
+        curv_loss_fn = compute_3d_curvature_loss
+        sck_loss_fn = compute_sck_loss
 
     # 3. Pre-cache novel-view rays on GPU (dynamically rebuilt when user adjusts HUD sliders)
     init_elev_min = float(args.render_elev_min) if args.render_elev_min is not None else float(train_sensor.elevation_min_deg)
@@ -3019,8 +3144,34 @@ def main() -> None:
         "res": -1,
     }
 
+    param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+    buf_bytes = sum(b.numel() * b.element_size() for b in model.buffers())
+    total_params = sum(p.numel() for p in model.parameters())
+    model_mem_mb = (param_bytes + buf_bytes) / 1e6
+    model_mem_str = f"{model_mem_mb:.2f} MB ({total_params / 1e6:.2f}M params)"
+
+    mesh_library: Dict[str, Any] = {}
+    mesh_paths = sorted({
+        o["mesh_path"] for o in scene_cfg.get("scene_objects", [])
+        if o.get("type") == "mesh" and o.get("mesh_path")
+    })
+    if mesh_paths:
+        from assets.primitives import load_obj_mesh
+        for mp in mesh_paths:
+            p = Path(mp)
+            if not p.is_file():
+                p = Path(__file__).resolve().parent / mp
+            if p.is_file():
+                verts, faces = load_obj_mesh(p)
+                mesh_library[mp] = {
+                    "verts": np.round(verts.reshape(-1), 4).tolist(),
+                    "faces": faces.reshape(-1).tolist(),
+                }
+
     scene_payload = {
         "model": args.model,
+        "model_mem_mb": model_mem_mb,
+        "model_mem_str": model_mem_str,
         "s_max": args.s_max,
         "render_pos": args.render_pos,
         "no_gt_scene": args.no_gt_scene,
@@ -3036,6 +3187,7 @@ def main() -> None:
         "show_unobserved": args.show_unobserved,
         "mesh_res": args.mesh_res,
         "scene_objects": scene_cfg.get("scene_objects", []),
+        "mesh_library": mesh_library,
     }
     state = LiveServerState(scene_payload=scene_payload, args=args)
     server = start_http_server(state, args.host, args.port)
@@ -3280,6 +3432,7 @@ def main() -> None:
         while not state.stop_event.is_set():
             optimizer, scheduler = make_optimizer_and_scheduler(model, args, device)
             global_step = 0
+            ctf_done = False
             last_loss = float("nan")
             last_rps = 0.0
             active_lvls = float(orig_model.hash_grid.n_levels) if args.model == "hash" else 0.0
@@ -3339,8 +3492,10 @@ def main() -> None:
                         break
 
                     ctf_prog = min(1.0, global_step / ctf_steps)
-                    if use_ctf:
+                    if use_ctf and not ctf_done:
                         active_lvls = orig_model.set_coarse_to_fine_progress(ctf_prog)
+                        if ctf_prog >= 1.0:
+                            ctf_done = True
 
                     optimizer.zero_grad(set_to_none=True)
                     ray_o = batch["ray_o"]
@@ -3370,10 +3525,11 @@ def main() -> None:
                             hit_masks=hit_mask,
                         )
 
-                    _, _, round_outputs, p_hit = model(ray_o, ray_d)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                        _, _, round_outputs, p_hit = model(ray_o, ray_d)
 
                     if args.model == "hash":
-                        loss = compute_hash_sck_loss(
+                        loss = hash_loss_fn(
                             round_outputs=round_outputs,
                             hit_range=hit_range,
                             p_hit=p_hit,
@@ -3388,21 +3544,22 @@ def main() -> None:
                                 curv_eps = orig_model.curv_eps_start + ctf_prog * (
                                     orig_model.curv_eps_end - orig_model.curv_eps_start
                                 )
-                                loss_curv = compute_3d_curvature_loss(
-                                    model=orig_model,
-                                    ray_o=ray_o,
-                                    ray_d=ray_d,
-                                    hit_range=hit_range,
-                                    hit_mask=hit_mask,
-                                    num_samples=orig_model.curv_samples,
-                                    eps=curv_eps,
-                                    s_max=args.s_max,
-                                )
+                                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                    loss_curv = curv_loss_fn(
+                                        model=orig_model,
+                                        ray_o=ray_o,
+                                        ray_d=ray_d,
+                                        hit_range=hit_range,
+                                        hit_mask=hit_mask,
+                                        num_samples=orig_model.curv_samples,
+                                        eps=curv_eps,
+                                        s_max=args.s_max,
+                                    )
                                 loss = loss + (reg_scale * orig_model.lambda_curv) * loss_curv
                             if orig_model.lambda_hash_l2 > 0.0:
                                 loss = loss + (reg_scale * orig_model.lambda_hash_l2) * orig_model.fine_hash_l2_loss()
                     else:
-                        loss, _ = compute_sck_loss(
+                        loss, _ = sck_loss_fn(
                             round_outputs=round_outputs,
                             hit_range=hit_range,
                             p_hit=p_hit,
