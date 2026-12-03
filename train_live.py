@@ -38,6 +38,17 @@ import torch.nn.functional as F
 
 from generate_training_data import load_scene_from_config
 from hash_sck_model import HashSCKNetwork, compute_3d_curvature_loss, compute_hash_sck_loss
+from submap_sck import (
+    KeyframeChunk,
+    SubmapConfig,
+    SubmapManager,
+    invert_se3,
+    make_se3,
+    ray_aabb_intersect,
+    transform_directions,
+    transform_points,
+    transform_rays,
+)
 from sck_model import (
     DeeperSCKNetwork,
     GPURayBatcher,
@@ -146,6 +157,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="btn-row">
       <button id="btn-cam">Reset Cam</button>
+      <button id="btn-chunks">Chunks: Off (B)</button>
     </div>
     <div class="row">
       <label for="sel-geom">Point style (V)</label>
@@ -231,7 +243,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <div class="cbar-labels"><span id="cbar-min">0.0</span><span id="cbar-mid">Range (m)</span><span id="cbar-max">15.0</span></div>
     </div>
   </div>
-  <div class="footer-hint">Left-drag: Orbit &bull; Right-drag: Pan &bull; Scroll: Zoom &bull; Arrows: Fly (Shift: Fast)</div>
+  <div class="footer-hint">Mouse drag: Turn &bull; WASD: Move Sensor (Const Z) &bull; Shift: Fast &bull; Scroll: Zoom &bull; B: Chunks</div>
 </div>
 
 <script type="module">
@@ -261,8 +273,42 @@ container.appendChild(renderer.domElement);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
+controls.enablePan = false; // Mouse drag turns around the virtual sensor; WASD translates sensor in XY
 controls.target.copy(DEFAULT_CAM_TGT);
 controls.update();
+
+// Chunk boundary wireframe overlay (toggled with 'B' or HUD button)
+const chunkBoundsGroup = new THREE.Group();
+scene.add(chunkBoundsGroup);
+let showChunkBounds = false;
+let chunkBoxEntries = []; // [{ cx, cy, bbox_min, bbox_max, line, mat }]
+let sensorZ = 1.5;
+const DEFAULT_CAM_OFFSET = new THREE.Vector3(10.5, -10.5, 7.3);
+
+function updateChunksButton() {
+  const btn = document.getElementById('btn-chunks');
+  if (!btn) return;
+  if (showChunkBounds) {
+    btn.textContent = `Chunks: On (${chunkBoxEntries.length}) (B)`;
+    btn.classList.add('primary');
+  } else {
+    btn.textContent = 'Chunks: Off (B)';
+    btn.classList.remove('primary');
+  }
+  chunkBoundsGroup.visible = showChunkBounds;
+}
+
+function highlightOccupiedChunk() {
+  const sx = sensorMarker.position.x;
+  const sy = sensorMarker.position.y;
+  for (const entry of chunkBoxEntries) {
+    const bmin = entry.bbox_min;
+    const bmax = entry.bbox_max;
+    const inside = (sx >= bmin[0] && sx <= bmax[0] && sy >= bmin[1] && sy <= bmax[1]);
+    entry.mat.color.setHex(inside ? 0x38bdf8 : 0x64748b);
+    entry.mat.opacity = inside ? 0.90 : 0.30;
+  }
+}
 
 // 3-point studio lighting + soft sensor headlight so spheres & normal patches reflect light nicely
 scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.65));
@@ -818,8 +864,40 @@ async function loadScene() {
     const resp = await fetch('/api/scene');
     const data = await resp.json();
     if (data.render_pos) {
-      sensorMarker.position.set(...data.render_pos);
-      sensorLight.position.set(...data.render_pos);
+      sensorZ = Number(data.render_pos[2]);
+      sensorMarker.position.set(data.render_pos[0], data.render_pos[1], sensorZ);
+      sensorLight.position.copy(sensorMarker.position);
+      controls.target.copy(sensorMarker.position);
+      camera.position.copy(sensorMarker.position).add(DEFAULT_CAM_OFFSET);
+      controls.update();
+    }
+    if (Array.isArray(data.mesh_chunks) && data.mesh_chunks.length > 0) {
+      chunkBoxEntries = [];
+      while (chunkBoundsGroup.children.length > 0) {
+        chunkBoundsGroup.remove(chunkBoundsGroup.children[0]);
+      }
+      for (const ch of data.mesh_chunks) {
+        const bmin = ch.bbox_min;
+        const bmax = ch.bbox_max;
+        const sx = Math.max(1e-3, bmax[0] - bmin[0]);
+        const sy = Math.max(1e-3, bmax[1] - bmin[1]);
+        const sz = Math.max(1e-3, bmax[2] - bmin[2]);
+        const boxGeom = new THREE.BoxGeometry(sx, sy, sz);
+        const edgesGeom = new THREE.EdgesGeometry(boxGeom);
+        const mat = new THREE.LineBasicMaterial({
+          color: 0x64748b,
+          transparent: true,
+          opacity: 0.30,
+          depthWrite: false,
+        });
+        const line = new THREE.LineSegments(edgesGeom, mat);
+        line.position.set(0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2]));
+        chunkBoundsGroup.add(line);
+        chunkBoxEntries.push({ cx: ch.cx, cy: ch.cy, bbox_min: bmin, bbox_max: bmax, line, mat });
+      }
+      showChunkBounds = (chunkBoxEntries.length > 1);
+      highlightOccupiedChunk();
+      updateChunksButton();
     }
     if (data.s_max) currentSMax = data.s_max;
     if (data.model) document.getElementById('hud-title').textContent = `LiZARD Live (${data.model.toUpperCase()} SCK)`;
@@ -1249,21 +1327,37 @@ document.getElementById('rng-size').addEventListener('input', (e) => {
   rebuildCloudVisual();
 });
 document.getElementById('btn-cam').addEventListener('click', () => {
-  camera.position.copy(DEFAULT_CAM_POS);
-  controls.target.copy(DEFAULT_CAM_TGT);
+  controls.target.copy(sensorMarker.position);
+  camera.position.copy(sensorMarker.position).add(DEFAULT_CAM_OFFSET);
   controls.update();
 });
+function toggleChunkBounds() {
+  showChunkBounds = !showChunkBounds;
+  updateChunksButton();
+}
+document.getElementById('btn-chunks').addEventListener('click', toggleChunkBounds);
 
 const GEOM_CYCLE = ['patches', 'mesh', 'mesh+patches', 'spheres', 'points'];
 const GT_CYCLE = ['transparent', 'both', 'wireframe', 'off'];
 const keysDown = new Set();
+function normMoveKey(key) {
+  if (key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight' || key === 'Shift') {
+    return key;
+  }
+  return key.toLowerCase();
+}
 window.addEventListener('blur', () => keysDown.clear());
-window.addEventListener('keyup', (e) => keysDown.delete(e.key));
+window.addEventListener('keyup', (e) => keysDown.delete(normMoveKey(e.key)));
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-  if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Shift') {
+  const nk = normMoveKey(e.key);
+  if (
+    nk === 'w' || nk === 'a' || nk === 's' || nk === 'd' ||
+    nk === 'ArrowUp' || nk === 'ArrowDown' || nk === 'ArrowLeft' || nk === 'ArrowRight' ||
+    nk === 'Shift'
+  ) {
     if (e.key.startsWith('Arrow')) e.preventDefault();
-    keysDown.add(e.key);
+    keysDown.add(nk);
     return;
   }
   const k = e.key.toLowerCase();
@@ -1271,6 +1365,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'r') sendControl('reset');
   else if (k === 'm') sendControl('toggle_method');
   else if (k === 'u') toggleUnobs();
+  else if (k === 'b') toggleChunkBounds();
   else if (k === 'v') {
     geomMode = GEOM_CYCLE[(GEOM_CYCLE.indexOf(geomMode) + 1) % GEOM_CYCLE.length];
     document.getElementById('sel-geom').value = geomMode;
@@ -1293,6 +1388,16 @@ const _flyFwd = new THREE.Vector3();
 const _flyRight = new THREE.Vector3();
 const _flyDelta = new THREE.Vector3();
 let _lastFrameTime = performance.now();
+let _lastSensorPushTime = 0;
+let _sensorPosDirty = false;
+
+function pushSensorPosNow() {
+  _sensorPosDirty = false;
+  _lastSensorPushTime = performance.now();
+  sendControl('set_sensor_pos', {
+    pos: [sensorMarker.position.x, sensorMarker.position.y, sensorZ],
+  });
+}
 
 function animate() {
   requestAnimationFrame(animate);
@@ -1300,20 +1405,46 @@ function animate() {
   const dt = Math.min(0.05, (now - _lastFrameTime) * 0.001);
   _lastFrameTime = now;
 
+  // Horizontal look direction from camera (mouse drag controls turning)
+  camera.getWorldDirection(_flyFwd);
+  _flyFwd.z = 0;
+  if (_flyFwd.lengthSq() > 1e-6) {
+    _flyFwd.normalize();
+    sensorMarker.rotation.z = Math.atan2(_flyFwd.y, _flyFwd.x);
+  } else {
+    _flyFwd.set(1, 0, 0);
+  }
+
+  let moved = false;
   if (keysDown.size > 0) {
-    const fwdInput = (keysDown.has('ArrowUp') ? 1 : 0) - (keysDown.has('ArrowDown') ? 1 : 0);
-    const strafeInput = (keysDown.has('ArrowRight') ? 1 : 0) - (keysDown.has('ArrowLeft') ? 1 : 0);
+    const fwdInput = ((keysDown.has('w') || keysDown.has('ArrowUp')) ? 1 : 0)
+                   - ((keysDown.has('s') || keysDown.has('ArrowDown')) ? 1 : 0);
+    const strafeInput = ((keysDown.has('d') || keysDown.has('ArrowRight')) ? 1 : 0)
+                      - ((keysDown.has('a') || keysDown.has('ArrowLeft')) ? 1 : 0);
     if (fwdInput !== 0 || strafeInput !== 0) {
       const speed = (keysDown.has('Shift') ? 14.0 : 5.5) * dt;
-      camera.getWorldDirection(_flyFwd).normalize();
       _flyRight.crossVectors(_flyFwd, camera.up).normalize();
       _flyDelta.set(0, 0, 0);
       if (fwdInput !== 0) _flyDelta.addScaledVector(_flyFwd, fwdInput);
       if (strafeInput !== 0) _flyDelta.addScaledVector(_flyRight, strafeInput);
-      _flyDelta.normalize().multiplyScalar(speed);
-      camera.position.add(_flyDelta);
-      controls.target.add(_flyDelta);
+      _flyDelta.z = 0;
+      if (_flyDelta.lengthSq() > 1e-8) {
+        _flyDelta.normalize().multiplyScalar(speed);
+        sensorMarker.position.x += _flyDelta.x;
+        sensorMarker.position.y += _flyDelta.y;
+        sensorMarker.position.z = sensorZ;
+        sensorLight.position.copy(sensorMarker.position);
+        camera.position.add(_flyDelta);
+        controls.target.copy(sensorMarker.position);
+        highlightOccupiedChunk();
+        _sensorPosDirty = true;
+        moved = true;
+      }
     }
+  }
+
+  if (_sensorPosDirty && (!moved || (now - _lastSensorPushTime) >= 90)) {
+    pushSensorPosNow();
   }
 
   controls.update();
@@ -1575,6 +1706,173 @@ def render_cloud_fast_gpu(
     )
 
 
+@torch.no_grad()
+def render_submap_cloud_fast_gpu(
+    chunks: List[KeyframeChunk],
+    render_rays_o: torch.Tensor,
+    render_rays_d: torch.Tensor,
+    grid_shape: Tuple[int, int],
+    method: str = "sample",
+    threshold: float = 0.5,
+    non_return_threshold: float = 0.1,
+    batch_size: int = 16384,
+    local_prob_delta: float = 0.25,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Multi-chunk Beer-Lambert novel-view renderer chaining rays across overlapping/neighboring chunks.
+
+    Processes chunks in near-to-far order from the sensor origin, accumulating survival
+    transmittance T = prod(1 - c_max_chunk) so rays passing through empty air in the
+    occupied chunk seamlessly hit surfaces in surrounding/perimeter chunks.
+    """
+    H, W = grid_shape
+    total_rays = render_rays_o.shape[0]
+    device = render_rays_o.device
+    if not chunks or total_rays == 0:
+        empty3 = np.empty((0, 3), dtype=np.float32)
+        empty1 = np.empty((0,), dtype=np.float32)
+        return empty3, empty3, empty1, empty1, empty1
+
+    # Order candidate chunks near-to-far from sensor origin
+    sensor_o = render_rays_o[0]
+    max_reach = max(c.model.s_max for c in chunks) + 2.0 * max(c.bound for c in chunks)
+    ordered = sorted(
+        [c for c in chunks if float(torch.linalg.norm(c.center_world - sensor_o).item()) <= max_reach],
+        key=lambda c: float(torch.linalg.norm(c.center_world - sensor_o).item()),
+    )
+    if not ordered:
+        ordered = [min(chunks, key=lambda c: float(torch.linalg.norm(c.center_world - sensor_o).item()))]
+
+    transmittance = torch.ones((total_rays,), device=device, dtype=torch.float32)
+    u_target = (
+        torch.full((total_rays,), float(threshold), device=device, dtype=torch.float32)
+        if method == "threshold"
+        else torch.rand((total_rays,), device=device, dtype=torch.float32)
+    )
+    med_target_val = float(threshold)
+
+    all_ranges = torch.zeros((total_rays,), device=device, dtype=torch.float32)
+    all_med_ranges = torch.zeros((total_rays,), device=device, dtype=torch.float32)
+    all_probs = torch.zeros((total_rays,), device=device, dtype=torch.float32)
+    all_local_probs = torch.zeros((total_rays,), device=device, dtype=torch.float32)
+    all_valid = torch.zeros((total_rays,), device=device, dtype=torch.bool)
+    all_med_valid = torch.zeros((total_rays,), device=device, dtype=torch.bool)
+
+    def _invert_cdf(s_ext: torch.Tensor, c_ext: torch.Tensor, target: torch.Tensor, K: int) -> torch.Tensor:
+        idx = torch.searchsorted(c_ext.contiguous(), target, right=True).clamp(1, K)
+        idx_left = idx - 1
+        c_0 = torch.gather(c_ext, 1, idx_left).squeeze(-1)
+        c_1 = torch.gather(c_ext, 1, idx).squeeze(-1)
+        s_0 = torch.gather(s_ext, 1, idx_left).squeeze(-1)
+        s_1 = torch.gather(s_ext, 1, idx).squeeze(-1)
+        alpha = torch.clamp((target.squeeze(-1) - c_0) / torch.clamp(c_1 - c_0, min=1e-5), 0.0, 1.0)
+        return s_0 + alpha * (s_1 - s_0)
+
+    def _eval_cdf(s_ext: torch.Tensor, c_ext: torch.Tensor, q_ranges: torch.Tensor, K: int) -> torch.Tensor:
+        idx = torch.searchsorted(s_ext.contiguous(), q_ranges.unsqueeze(-1), right=True).clamp(1, K)
+        idx_left = idx - 1
+        s_0 = torch.gather(s_ext, 1, idx_left).squeeze(-1)
+        s_1 = torch.gather(s_ext, 1, idx).squeeze(-1)
+        c_0 = torch.gather(c_ext, 1, idx_left).squeeze(-1)
+        c_1 = torch.gather(c_ext, 1, idx).squeeze(-1)
+        alpha = torch.clamp((q_ranges - s_0) / torch.clamp(s_1 - s_0, min=1e-5), 0.0, 1.0)
+        return c_0 + alpha * (c_1 - c_0)
+
+    for c in ordered:
+        need_any = (~all_valid) | (~all_med_valid)
+        if not need_any.any():
+            break
+
+        T_k_w = invert_se3(c.T_world_from_kf)
+        ro_k, rd_k = transform_rays(render_rays_o, render_rays_d, T_k_w)
+        hits_box, t_enter, t_exit = ray_aabb_intersect(ro_k, rd_k, c.bound)
+        active_mask = need_any & hits_box & ((t_exit - t_enter) >= c.model.s_min)
+        if not active_mask.any():
+            continue
+
+        active_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+        was_training = c.model.training
+        c.model.eval()
+
+        for b0 in range(0, active_idx.shape[0], batch_size):
+            b_idx = active_idx[b0 : b0 + batch_size]
+            te = t_enter[b_idx]
+            chord = torch.clamp(t_exit[b_idx] - te, min=c.model.s_min, max=c.model.s_max)
+            bo = ro_k[b_idx] + te.unsqueeze(-1) * rd_k[b_idx]
+            bd = rd_k[b_idx]
+
+            s_knots, c_knots, _, p_hit = c.model(bo, bd)
+            K = s_knots.shape[1]
+            s_ext = F.pad(s_knots, (1, 0), value=0.0)
+            c_ext = F.pad(c_knots, (1, 0), value=0.0)
+
+            # Clamp local CDF at this chunk's exit face (chord) so knots beyond the chunk never leak in
+            c_at_chord = _eval_cdf(s_ext, c_ext, chord, K)
+            c_ext = torch.minimum(c_ext, c_at_chord.unsqueeze(-1))
+
+            ray_hit_ok = (1.0 - p_hit).squeeze(-1) <= non_return_threshold
+            # If this chunk predicts non-return, it contributes 0 hazard so it never corrupts downstream chunks
+            c_eff = torch.where(ray_hit_ok.unsqueeze(-1), c_ext, torch.zeros_like(c_ext))
+            c_max_loc = c_eff[:, -1]
+
+            T_prev = transmittance[b_idx]
+            c_entry = 1.0 - T_prev
+            c_global = 1.0 - T_prev.unsqueeze(-1) * (1.0 - c_eff)
+            c_max_g = c_global[:, -1]
+
+            # Deterministic median hit (for smooth normals)
+            need_med = ~all_med_valid[b_idx]
+            med_hit_now = need_med & ray_hit_ok & (c_max_g >= med_target_val) & (med_target_val > c_entry)
+            if med_hit_now.any():
+                mt = torch.full((b_idx.shape[0], 1), med_target_val, device=device)
+                s_med = torch.clamp(_invert_cdf(s_ext, c_global, mt, K), max=chord)
+                all_med_ranges[b_idx[med_hit_now]] = te[med_hit_now] + s_med[med_hit_now]
+                all_med_valid[b_idx[med_hit_now]] = True
+
+            # Sampled / threshold hit
+            need_val = ~all_valid[b_idx]
+            ut_1d = u_target[b_idx]
+            hit_now = need_val & ray_hit_ok & (c_max_g >= ut_1d) & (ut_1d > c_entry)
+            if hit_now.any():
+                s_pred = torch.clamp(_invert_cdf(s_ext, c_global, ut_1d.unsqueeze(-1), K), max=chord)
+                c_hi = _eval_cdf(s_ext, c_eff, s_pred + local_prob_delta, K)
+                c_lo = _eval_cdf(s_ext, c_eff, torch.clamp(s_pred - local_prob_delta, min=0.0), K)
+                loc_p = torch.clamp(c_hi - c_lo, 0.0, 1.0)
+                sel = b_idx[hit_now]
+                all_ranges[sel] = te[hit_now] + s_pred[hit_now]
+                all_probs[sel] = c_max_g[hit_now]
+                all_local_probs[sel] = loc_p[hit_now]
+                all_valid[sel] = True
+
+            # Update remaining transmittance ONLY from clamped, valid in-chunk hazard
+            transmittance[b_idx] = T_prev * torch.clamp(1.0 - c_max_loc, min=0.0, max=1.0)
+
+        if was_training:
+            c.model.train()
+
+    if not all_valid.any():
+        empty3 = np.empty((0, 3), dtype=np.float32)
+        empty1 = np.empty((0,), dtype=np.float32)
+        return empty3, empty3, empty1, empty1, empty1
+
+    all_pts = render_rays_o + all_ranges.unsqueeze(-1) * render_rays_d
+    all_med_pts = render_rays_o + all_med_ranges.unsqueeze(-1) * render_rays_d
+    normals_grid = estimate_grid_normals_gpu(
+        all_med_pts.view(H, W, 3),
+        all_med_ranges.view(H, W),
+        all_med_valid.view(H, W),
+        render_rays_d.view(H, W, 3),
+    )
+    all_normals = normals_grid.view(total_rays, 3)
+
+    return (
+        all_pts[all_valid].cpu().numpy().astype(np.float32, copy=False),
+        all_normals[all_valid].cpu().numpy().astype(np.float32, copy=False),
+        all_ranges[all_valid].cpu().numpy().astype(np.float32, copy=False),
+        all_probs[all_valid].cpu().numpy().astype(np.float32, copy=False),
+        all_local_probs[all_valid].cpu().numpy().astype(np.float32, copy=False),
+    )
+
+
 # ==============================================================================
 # 2b. Live 3D Field Marching Cubes (vtkFlyingEdges3D)
 # ==============================================================================
@@ -1623,14 +1921,169 @@ def compute_scene_bbox(
 
 
 def _gaussian_blur_3d(vol_5d: torch.Tensor, sigma: float, radius: int) -> torch.Tensor:
-    """Separable 3D Gaussian blur on GPU for (B, 1, nx, ny, nz) volume (same-size output)."""
+    """Separable 3D Gaussian blur on GPU for (B, 1, nx, ny, nz) volume (same-size output).
+
+    Uses replicate padding so chunk/tile edges do not darken toward zero.
+    """
+    if radius <= 0:
+        return vol_5d
     coords = torch.arange(-radius, radius + 1, device=vol_5d.device, dtype=vol_5d.dtype)
     k = torch.exp(-0.5 * (coords / sigma) ** 2)
     k = k / k.sum()
-    x = F.conv3d(vol_5d, k.view(1, 1, -1, 1, 1), padding=(radius, 0, 0))
-    x = F.conv3d(x, k.view(1, 1, 1, -1, 1), padding=(0, radius, 0))
-    x = F.conv3d(x, k.view(1, 1, 1, 1, -1), padding=(0, 0, radius))
+    r = int(radius)
+    x = F.pad(vol_5d, (r, r, r, r, r, r), mode="replicate")
+    x = F.conv3d(x, k.view(1, 1, -1, 1, 1))
+    x = F.conv3d(x, k.view(1, 1, 1, -1, 1))
+    x = F.conv3d(x, k.view(1, 1, 1, 1, -1))
     return x
+
+
+def compute_mesh_chunks(
+    bbox_min: Tuple[float, float, float],
+    bbox_max: Tuple[float, float, float],
+    chunk_size: float = 16.0,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Partitions the XY scene bounding box into a grid of spatial chunks for Marching Cubes.
+
+    Returns:
+        (chunks, ncx, ncy) where each chunk dict has keys:
+        'cx', 'cy', 'id', 'bbox_min', 'bbox_max'.
+    """
+    x0, y0, z0 = bbox_min
+    x1, y1, z1 = bbox_max
+    sx = max(x1 - x0, 1e-3)
+    sy = max(y1 - y0, 1e-3)
+    if chunk_size <= 0.0:
+        ncx, ncy = 1, 1
+    else:
+        ncx = max(1, int(math.ceil(sx / float(chunk_size))))
+        ncy = max(1, int(math.ceil(sy / float(chunk_size))))
+    dx = sx / ncx
+    dy = sy / ncy
+    chunks: List[Dict[str, Any]] = []
+    cid = 0
+    for cx in range(ncx):
+        for cy in range(ncy):
+            chunks.append(
+                {
+                    "id": cid,
+                    "cx": cx,
+                    "cy": cy,
+                    "bbox_min": (x0 + cx * dx, y0 + cy * dy, z0),
+                    "bbox_max": (x0 + (cx + 1) * dx, y0 + (cy + 1) * dy, z1),
+                }
+            )
+            cid += 1
+    return chunks, ncx, ncy
+
+
+def spiral_chunk_order(ncx: int, ncy: int, start_cx: int, start_cy: int) -> List[Tuple[int, int]]:
+    """Returns all (cx, cy) chunk coordinates ordered in an outward 2D spiral from (start_cx, start_cy)."""
+    scx = max(0, min(ncx - 1, int(start_cx)))
+    scy = max(0, min(ncy - 1, int(start_cy)))
+    order: List[Tuple[int, int]] = [(scx, scy)]
+    total = ncx * ncy
+    if total <= 1:
+        return order
+
+    cx, cy = scx, scy
+    # Standard counter-clockwise outward grid spiral: +X, +Y, -X, -Y
+    dirs = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+    step_len = 1
+    d_idx = 0
+    max_steps = (max(ncx, ncy) + 1) * 2
+    while len(order) < total and step_len <= max_steps:
+        for _ in range(2):
+            dx, dy = dirs[d_idx % 4]
+            d_idx += 1
+            for _ in range(step_len):
+                cx += dx
+                cy += dy
+                if 0 <= cx < ncx and 0 <= cy < ncy:
+                    order.append((cx, cy))
+                    if len(order) >= total:
+                        return order
+        step_len += 1
+    return order
+
+
+def load_trajectory_poses(
+    data_dir: Path,
+    rays_o: np.ndarray,
+    use_sensor_rotation: bool = False,
+) -> List[torch.Tensor]:
+    """Loads SE(3) keyframe anchor poses from training_scans.npz (or falls back to ray origins).
+
+    By default, chunks are initialized with identity orientation (gravity/world-axis-aligned)
+    at each sensor position so adjacent chunks align cleanly without tilted wedge seams,
+    while still storing a full 4x4 SE(3) T_world_from_kf for 6-DoF loop-closure updates.
+    """
+    consolidated = data_dir / "training_scans.npz"
+    poses: List[torch.Tensor] = []
+    if consolidated.exists():
+        npz = np.load(consolidated)
+        if "sensor_positions" in npz.files:
+            pos = npz["sensor_positions"].astype(np.float32)
+            rots = (
+                npz["sensor_rotations"].astype(np.float32)
+                if (use_sensor_rotation and "sensor_rotations" in npz.files)
+                else None
+            )
+            for i in range(len(pos)):
+                R = torch.from_numpy(rots[i]) if rots is not None else None
+                t = torch.from_numpy(pos[i])
+                poses.append(make_se3(R=R, t=t))
+            if poses:
+                return poses
+
+    # Fallback: subsample unique ray origins along the dataset
+    step = max(1, len(rays_o) // 256)
+    for i in range(0, len(rays_o), step):
+        poses.append(make_se3(t=torch.from_numpy(rays_o[i].astype(np.float32))))
+    return poses
+
+
+def chunk_world_aabb(chunk: KeyframeChunk, use_core: bool = False) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Computes world-space axis-aligned bounding box enclosing a KeyframeChunk's local cube."""
+    b = chunk.core_bound if use_core else chunk.bound
+    corners = torch.tensor(
+        [
+            [-b, -b, -b], [-b, -b, b], [-b, b, -b], [-b, b, b],
+            [b, -b, -b], [b, -b, b], [b, b, -b], [b, b, b],
+        ],
+        device=chunk.device,
+        dtype=torch.float32,
+    )
+    w_corners = transform_points(corners, chunk.T_world_from_kf)
+    lo = w_corners.min(dim=0).values.cpu().tolist()
+    hi = w_corners.max(dim=0).values.cpu().tolist()
+    return (float(lo[0]), float(lo[1]), float(lo[2])), (float(hi[0]), float(hi[1]), float(hi[2]))
+
+
+def spiral_submap_order(
+    chunks: List[KeyframeChunk],
+    sensor_pos: List[float],
+    ring_step: float = 6.0,
+) -> List[KeyframeChunk]:
+    """Orders KeyframeChunks in an outward spiral starting from the chunk closest to sensor_pos."""
+    if len(chunks) <= 1:
+        return list(chunks)
+    sx, sy = float(sensor_pos[0]), float(sensor_pos[1])
+    step = max(float(ring_step), 1e-3)
+    scored: List[Tuple[int, float, float, KeyframeChunk]] = []
+    for c in chunks:
+        ctr = c.center_world.detach().cpu()
+        dx = float(ctr[0].item()) - sx
+        dy = float(ctr[1].item()) - sy
+        dist = math.hypot(dx, dy)
+        ring = int(dist / step)
+        ang = math.atan2(dy, dx)
+        scored.append((ring, ang, dist, c))
+    # Closest chunk is always strictly first, followed by outward rings swept counter-clockwise
+    closest_idx = min(range(len(scored)), key=lambda i: scored[i][2])
+    first = scored.pop(closest_idx)[3]
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [first] + [item[3] for item in scored]
 
 
 @torch.no_grad()
@@ -2391,12 +2844,76 @@ class OnlineVisibilityGrid:
         return (obs_5d[0, 0] > 0.15).float().cpu().numpy().astype(np.float32)
 
     @torch.no_grad()
+    def get_observed_mask_subbox(
+        self,
+        sub_bbox_min: Tuple[float, float, float],
+        sub_bbox_max: Tuple[float, float, float],
+        target_shape: Tuple[int, int, int],
+    ) -> np.ndarray:
+        """Samples the smoothed global observed mask onto an arbitrary sub-box (e.g. a Marching Cubes chunk)."""
+        obs_5d = _gaussian_blur_3d(
+            self.grid.view(1, 1, self.nx, self.ny, self.nz).float(), sigma=0.7, radius=1
+        )
+        gx0, gy0, gz0 = self.origin
+        gsx = max(self.spacing[0] * max(1, self.nx - 1), 1e-6)
+        gsy = max(self.spacing[1] * max(1, self.ny - 1), 1e-6)
+        gsz = max(self.spacing[2] * max(1, self.nz - 1), 1e-6)
+        sx0, sy0, sz0 = sub_bbox_min
+        sx1, sy1, sz1 = sub_bbox_max
+        tnx, tny, tnz = target_shape
+        xs = (torch.linspace(sx0, sx1, tnx, device=self.device, dtype=torch.float32) - gx0) * (2.0 / gsx) - 1.0
+        ys = (torch.linspace(sy0, sy1, tny, device=self.device, dtype=torch.float32) - gy0) * (2.0 / gsy) - 1.0
+        zs = (torch.linspace(sz0, sz1, tnz, device=self.device, dtype=torch.float32) - gz0) * (2.0 / gsz) - 1.0
+        gnx, gny, gnz = torch.meshgrid(xs, ys, zs, indexing="ij")
+        grid = torch.stack([gnz, gny, gnx], dim=-1).unsqueeze(0)
+        sampled = F.grid_sample(
+            obs_5d, grid, mode="bilinear", padding_mode="zeros", align_corners=True
+        )[0, 0]
+        return (sampled > 0.15).float().cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
+    def get_observed_mask_oriented_box(
+        self,
+        local_bbox_min: Tuple[float, float, float],
+        local_bbox_max: Tuple[float, float, float],
+        target_shape: Tuple[int, int, int],
+        T_world_from_local: torch.Tensor,
+    ) -> np.ndarray:
+        """Samples the smoothed global observed mask onto an oriented local chunk grid."""
+        obs_5d = _gaussian_blur_3d(
+            self.grid.view(1, 1, self.nx, self.ny, self.nz).float(), sigma=0.7, radius=1
+        )
+        gx0, gy0, gz0 = self.origin
+        gsx = max(self.spacing[0] * max(1, self.nx - 1), 1e-6)
+        gsy = max(self.spacing[1] * max(1, self.ny - 1), 1e-6)
+        gsz = max(self.spacing[2] * max(1, self.nz - 1), 1e-6)
+        lx0, ly0, lz0 = local_bbox_min
+        lx1, ly1, lz1 = local_bbox_max
+        tnx, tny, tnz = target_shape
+        xs = torch.linspace(lx0, lx1, tnx, device=self.device, dtype=torch.float32)
+        ys = torch.linspace(ly0, ly1, tny, device=self.device, dtype=torch.float32)
+        zs = torch.linspace(lz0, lz1, tnz, device=self.device, dtype=torch.float32)
+        lx, ly, lz = torch.meshgrid(xs, ys, zs, indexing="ij")
+        pts_l = torch.stack([lx, ly, lz], dim=-1)
+        pts_w = transform_points(pts_l, T_world_from_local.to(device=self.device, dtype=torch.float32))
+        gnx = (pts_w[..., 0] - gx0) * (2.0 / gsx) - 1.0
+        gny = (pts_w[..., 1] - gy0) * (2.0 / gsy) - 1.0
+        gnz = (pts_w[..., 2] - gz0) * (2.0 / gsz) - 1.0
+        grid = torch.stack([gnz, gny, gnx], dim=-1).unsqueeze(0)
+        sampled = F.grid_sample(
+            obs_5d, grid, mode="bilinear", padding_mode="zeros", align_corners=True
+        )[0, 0]
+        return (sampled > 0.15).float().cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
     def sample_observed_blocks(
         self,
         blocks: List[Tuple[int, int, int, int, int, int, np.ndarray, np.ndarray]],
         dims: Tuple[int, int, int],
         spacing: Tuple[float, float, float],
         block_size: int,
+        sub_origin: Optional[Tuple[float, float, float]] = None,
+        T_world_from_local: Optional[torch.Tensor] = None,
     ) -> List[np.ndarray]:
         """Samples the smoothed observed mask ONLY on sparse active blocks via GPU grid_sample."""
         if not blocks:
@@ -2406,12 +2923,15 @@ class OnlineVisibilityGrid:
         )
         nx, ny, nz = dims
         dx, dy, dz = spacing
-        sx = max(dx * max(1, nx - 1), 1e-6)
-        sy = max(dy * max(1, ny - 1), 1e-6)
-        sz = max(dz * max(1, nz - 1), 1e-6)
-        inv_sx, inv_sy, inv_sz = 2.0 / sx, 2.0 / sy, 2.0 / sz
+        gx0, gy0, gz0 = self.origin
+        gsx = max(self.spacing[0] * max(1, self.nx - 1), 1e-6)
+        gsy = max(self.spacing[1] * max(1, self.ny - 1), 1e-6)
+        gsz = max(self.spacing[2] * max(1, self.nz - 1), 1e-6)
+        ox, oy, oz = sub_origin if sub_origin is not None else self.origin
+        inv_sx, inv_sy, inv_sz = 2.0 / gsx, 2.0 / gsy, 2.0 / gsz
         B = int(block_size)
         local_core = torch.arange(0, B + 1, device=self.device, dtype=torch.long)
+        T_w_l = T_world_from_local.to(device=self.device, dtype=torch.float32) if T_world_from_local is not None else None
 
         masks_out: List[np.ndarray] = []
         batch_sz = 16
@@ -2425,10 +2945,20 @@ class OnlineVisibilityGrid:
                 ix_c = (bx * B + local_core).clamp(0, nx - 1)
                 iy_c = (by * B + local_core).clamp(0, ny - 1)
                 iz_c = (bz * B + local_core).clamp(0, nz - 1)
-                cx_n = (ix_c.float() * dx) * inv_sx - 1.0
-                cy_n = (iy_c.float() * dy) * inv_sy - 1.0
-                cz_n = (iz_c.float() * dz) * inv_sz - 1.0
-                gnx, gny, gnz = torch.meshgrid(cx_n, cy_n, cz_n, indexing="ij")
+                if T_w_l is not None:
+                    px = ox + ix_c.float() * dx
+                    py = oy + iy_c.float() * dy
+                    pz = oz + iz_c.float() * dz
+                    glx, gly, glz = torch.meshgrid(px, py, pz, indexing="ij")
+                    pw = transform_points(torch.stack([glx, gly, glz], dim=-1), T_w_l)
+                    gnx = (pw[..., 0] - gx0) * inv_sx - 1.0
+                    gny = (pw[..., 1] - gy0) * inv_sy - 1.0
+                    gnz = (pw[..., 2] - gz0) * inv_sz - 1.0
+                else:
+                    cx_n = ((ox + ix_c.float() * dx) - gx0) * inv_sx - 1.0
+                    cy_n = ((oy + iy_c.float() * dy) - gy0) * inv_sy - 1.0
+                    cz_n = ((oz + iz_c.float() * dz) - gz0) * inv_sz - 1.0
+                    gnx, gny, gnz = torch.meshgrid(cx_n, cy_n, cz_n, indexing="ij")
                 grids.append(torch.stack([gnz, gny, gnx], dim=-1))
             grid_b = torch.stack(grids, dim=0)
             sampled = (
@@ -2436,7 +2966,7 @@ class OnlineVisibilityGrid:
                     obs_5d.expand(mb, -1, -1, -1, -1),
                     grid_b,
                     mode="bilinear",
-                    padding_mode="border",
+                    padding_mode="zeros",
                     align_corners=True,
                 )[:, 0]
                 > 0.15
@@ -2490,6 +3020,8 @@ class LiveServerState:
 
         self.scene_json = json.dumps(scene_payload).encode("utf-8")
         self.render_method = args.render_method
+        self.render_pos = [float(v) for v in scene_payload["render_pos"]]
+        self.render_z_const = float(self.render_pos[2])
         self.render_elev_min = float(scene_payload["render_elev_min"])
         self.render_elev_max = float(scene_payload["render_elev_max"])
         self.render_channels = int(scene_payload["render_channels"])
@@ -2821,6 +3353,13 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
                         state.mesh_res = max(32, min(1024, int(payload["grid_res"])))
                 state.mesh_dirty_event.set()
                 state.rerender_event.set()
+            elif cmd == "set_sensor_pos":
+                pos = payload.get("pos", None)
+                if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+                    with state.lock:
+                        state.render_pos = [float(pos[0]), float(pos[1]), state.render_z_const]
+                    state.sensor_dirty_event.set()
+                    state.rerender_event.set()
             elif cmd == "set_unobs":
                 with state.lock:
                     state.unobs_enabled = bool(payload.get("enabled", False))
@@ -2945,12 +3484,841 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh-iso", type=float, default=0.45, help="Initial Marching Cubes iso-level in (0, 1) (default: 0.45)")
     parser.add_argument("--clump-isolate", type=float, default=0.45, help="Difference-of-Gaussians clump isolation strength in [0, 1] (default: 0.45)")
     parser.add_argument("--mesh-res", type=int, default=96, help="Initial Marching Cubes grid resolution (default: 96)")
+    parser.add_argument("--mesh-chunk-size", type=float, default=16.0, help="XY chunk size in meters for spiral Marching Cubes (0 = single global chunk, default: 16.0)")
+    parser.add_argument("--submap", action="store_true", help="Train a separate keyframe-anchored HashSCKNetwork (unique UDF + HashGrid + MLP) per overlapping chunk")
+    parser.add_argument("--submap-bound", type=float, default=10.0, help="(--submap) Half-extent in meters of each keyframe chunk's local cube [-bound, +bound]^3 (default: 10.0)")
+    parser.add_argument("--submap-core", type=float, default=None, help="(--submap) Inner core half-extent for Marching Cubes (default: 0.75 * submap-bound)")
+    parser.add_argument("--submap-spawn-dist", type=float, default=10.0, help="(--submap) Min translation (m) between spawned keyframe chunks (default: 10.0)")
+    parser.add_argument("--submap-spawn-angle", type=float, default=90.0, help="(--submap) Min rotation (deg) between spawned keyframe chunks (default: 90.0)")
+    parser.add_argument("--submap-hashmap-log2", type=int, default=16, help="(--submap) log2_hashmap_size per chunk (default: 16)")
+    parser.add_argument("--submap-ring", type=int, default=1, help="(--submap) Number of extra circumscribing chunk rings around trajectory keyframes to capture off-trail hits (default: 1; 0 disables)")
     parser.add_argument("--show-unobserved", action="store_true", help="Show translucent 3D overlay of unobserved/blind-zone regions on startup")
     parser.add_argument("--no-mask-unobserved", action="store_true", help="Do not mask Marching Cubes mesh to online-observed voxels")
     parser.add_argument("--gt-style", type=str, choices=["transparent", "both", "wireframe", "off"], default="transparent", help="Initial ground-truth scene overlay style (default: transparent)")
     parser.add_argument("--no-gt-scene", action="store_true", help="Hide ground-truth room overlay on startup (alias for --gt-style off)")
     parser.add_argument("--save-checkpoint", type=str, default=None, help="Optional path to save trained model weights (.pt)")
     return parser.parse_args()
+
+
+def run_submap_live(
+    args: argparse.Namespace,
+    device: torch.device,
+    amp_enabled: bool,
+    data_dir: Path,
+    rays_o: np.ndarray,
+    rays_d: np.ndarray,
+    hit_ranges: np.ndarray,
+    hit_masks: np.ndarray,
+    scene_cfg: Dict[str, Any],
+    train_sensor: LidarProjectionModel,
+) -> None:
+    """Runs live training + spiral Marching Cubes with a unique HashSCKNetwork (UDF+HashGrid+MLP) per keyframe chunk."""
+    bound = float(args.submap_bound)
+    core_bound = float(args.submap_core) if args.submap_core is not None else float(0.75 * bound)
+    eff_s_max = float(args.s_max) if args.s_max is not None else min(2.0 * bound, 20.0)
+    args.s_max = eff_s_max
+
+    cfg_kwargs: Dict[str, Any] = {
+        "bound": bound,
+        "core_bound": core_bound,
+        "s_max": eff_s_max,
+        "spawn_dist": float(args.submap_spawn_dist),
+        "spawn_angle_deg": float(args.submap_spawn_angle),
+        "log2_hashmap_size": int(args.submap_hashmap_log2),
+        "lr_mlp": float(args.lr_mlp),
+        "lr_hash": float(args.lr_hash),
+        "coarse_to_fine": not args.no_coarse_to_fine,
+        "device": str(device),
+    }
+    for key, val in {
+        "num_knots": args.num_knots,
+        "hidden_dim": args.hidden_dim,
+        "num_rounds": args.num_rounds,
+        "cdf_mode": args.cdf_mode,
+        "knot_mode": args.knot_mode,
+        "udf_grid_res": args.udf_res,
+        "udf_active_frac": args.udf_active_frac,
+        "udf_band_radius": args.udf_band_radius,
+        "ctf_start_levels": args.ctf_start_levels,
+        "ctf_end_frac": args.ctf_end_frac,
+        "lambda_curv": args.lambda_curv,
+        "curv_samples": args.curv_samples,
+        "lambda_hash_l2": args.lambda_hash_l2,
+        "reg_every": args.reg_every,
+    }.items():
+        if val is not None:
+            cfg_kwargs[key] = val
+
+    submap_cfg = SubmapConfig(**cfg_kwargs)
+    mgr = SubmapManager(submap_cfg)
+
+    # 1. Spawn overlapping keyframe chunks along the sensor trajectory
+    poses = load_trajectory_poses(data_dir, rays_o)
+    for T_pose in poses:
+        mgr.maybe_spawn_keyframe(T_pose)
+    n_traj_chunks = len(mgr.chunks)
+
+    # 1b. Optionally spawn circumscribing perimeter ring(s) around trajectory keyframes
+    #     so off-trail structures observed from outside get their own chunks.
+    ring_count = max(0, int(args.submap_ring))
+    if ring_count > 0 and mgr.chunks:
+        # Subsample hit points on GPU to pre-filter empty perimeter candidates before allocating models
+        hit_idx = np.nonzero(hit_masks > 0.5)[0]
+        if len(hit_idx) > 65536:
+            hit_idx = hit_idx[np.linspace(0, len(hit_idx) - 1, 65536, dtype=np.int64)]
+        probe_o = torch.from_numpy(rays_o[hit_idx]).to(device)
+        probe_d = torch.from_numpy(rays_d[hit_idx]).to(device)
+        probe_r = torch.from_numpy(hit_ranges[hit_idx]).to(device)
+        probe_hits_w = probe_o + probe_r.unsqueeze(-1) * probe_d  # (P, 3)
+
+        ring_step = min(float(submap_cfg.spawn_dist), 2.0 * bound)
+        min_sep = 0.65 * ring_step
+        base_chunks = list(mgr.chunks)
+        for ring_lvl in range(1, ring_count + 1):
+            offsets = [
+                (dx, dy)
+                for dx in range(-ring_lvl, ring_lvl + 1)
+                for dy in range(-ring_lvl, ring_lvl + 1)
+                if max(abs(dx), abs(dy)) == ring_lvl
+            ]
+            for c_parent in base_chunks:
+                T_p = c_parent.T_world_from_kf
+                R_p = T_p[:3, :3]
+                t_p = T_p[:3, 3]
+                for dx, dy in offsets:
+                    local_off = torch.tensor(
+                        [dx * ring_step, dy * ring_step, 0.0], device=device, dtype=torch.float32
+                    )
+                    cand_pos = t_p + R_p @ local_off
+                    # Skip if too close to any existing chunk center
+                    if any(
+                        float(torch.linalg.norm(cand_pos - ec.center_world).item()) < min_sep
+                        for ec in mgr.chunks
+                    ):
+                        continue
+                    T_cand = make_se3(R=R_p, t=cand_pos, device=device)
+                    # Only allocate chunk if off-trail LiDAR hits actually fall inside its [-bound, +bound]^3 box
+                    pts_loc = transform_points(probe_hits_w, invert_se3(T_cand))
+                    n_in = int((pts_loc.abs() <= bound).all(dim=-1).sum().item())
+                    if n_in >= 16:
+                        mgr.maybe_spawn_keyframe(T_cand, force=True)
+
+    n_ring_chunks = len(mgr.chunks) - n_traj_chunks
+    print(
+        f"[Submap] Spawned {len(mgr.chunks)} chunk(s) "
+        f"({n_traj_chunks} trajectory + {n_ring_chunks} perimeter ring={ring_count}) | "
+        f"bound=±{bound:g}m, core=±{core_bound:g}m, spawn_dist={submap_cfg.spawn_dist:g}m, "
+        f"hashmap=2^{submap_cfg.log2_hashmap_size}",
+        flush=True,
+    )
+
+    # 2. Pre-assign & transform training rays into each chunk's local frame + build local UDFs
+    t_assign0 = time.perf_counter()
+    chunk_batchers: Dict[int, GPURayBatcher] = {}
+    valid_chunks: List[KeyframeChunk] = []
+    slice_sz = 500_000
+    n_total_rays = len(rays_o)
+    for c in mgr.chunks:
+        lo_parts, ld_parts, lr_parts, lm_parts = [], [], [], []
+        for s0 in range(0, n_total_rays, slice_sz):
+            s1 = min(s0 + slice_sz, n_total_rays)
+            bo = torch.from_numpy(rays_o[s0:s1]).to(device)
+            bd = torch.from_numpy(rays_d[s0:s1]).to(device)
+            br = torch.from_numpy(hit_ranges[s0:s1]).to(device)
+            bm = torch.from_numpy(hit_masks[s0:s1]).to(device)
+            ok, dk, rk, mk = c.world_to_local_rays(bo, bd, br, bm)
+            if ok.shape[0] > 0:
+                lo_parts.append(ok.cpu().numpy())
+                ld_parts.append(dk.cpu().numpy())
+                lr_parts.append(rk.cpu().numpy())
+                lm_parts.append(mk.cpu().numpy())
+        if not lo_parts:
+            continue
+        co = np.concatenate(lo_parts, axis=0)
+        cd = np.concatenate(ld_parts, axis=0)
+        cr = np.concatenate(lr_parts, axis=0)
+        cm = np.concatenate(lm_parts, axis=0)
+        if len(co) < 128:
+            continue
+        # Ensure sparser/perimeter chunks (like the cabin chunk) still get >= 16 gradient steps/epoch
+        min_batches_per_chunk = 16
+        b_sz = min(args.batch_size, max(2048, len(co) // min_batches_per_chunk))
+        b_sz = min(b_sz, len(co))
+        batcher = GPURayBatcher(
+            rays_o=co,
+            rays_d=cd,
+            hit_ranges=cr,
+            hit_masks=cm,
+            batch_size=b_sz,
+            shuffle=True,
+            drop_last=len(co) >= b_sz,
+            device=device,
+        )
+        if c.model.knot_mode == "udf" and c.model.udf_grid is not None:
+            c.model.udf_grid.build_from_rays(
+                batcher.rays_o, batcher.rays_d, batcher.hit_ranges, batcher.hit_masks
+            )
+        chunk_batchers[c.chunk_id] = batcher
+        valid_chunks.append(c)
+
+    mgr.chunks = valid_chunks
+    if not mgr.chunks:
+        raise RuntimeError("No submap chunks received overlapping training rays.")
+    steps_per_epoch = sum(max(1, len(chunk_batchers[c.chunk_id])) for c in mgr.chunks)
+    vis_every_steps = max(1, int(round(args.vis_every * steps_per_epoch)))
+    print(
+        f"[Submap] Assigned rays & built {len(mgr.chunks)} local CoarseUDFGrids in "
+        f"{time.perf_counter() - t_assign0:.2f}s | {steps_per_epoch} batches/epoch",
+        flush=True,
+    )
+
+    # 3. Global scene bbox, visibility grid, and viewer chunk boxes
+    mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, eff_s_max)
+    vis_grid = OnlineVisibilityGrid(
+        bbox_min=mesh_bbox_min,
+        bbox_max=mesh_bbox_max,
+        grid_res=96,
+        s_min=0.1,
+        s_max=eff_s_max,
+        samples_per_ray=48,
+        device=device,
+    )
+    # Populate visibility grid upfront in slices so unobserved masking works immediately
+    for s0 in range(0, n_total_rays, slice_sz):
+        s1 = min(s0 + slice_sz, n_total_rays)
+        vis_grid.update_batch(
+            torch.from_numpy(rays_o[s0:s1]).to(device),
+            torch.from_numpy(rays_d[s0:s1]).to(device),
+            torch.from_numpy(hit_ranges[s0:s1]).to(device),
+            torch.from_numpy(hit_masks[s0:s1]).to(device),
+        )
+
+    mesh_chunks_payload = []
+    for c in mgr.chunks:
+        lo, hi = chunk_world_aabb(c, use_core=False)
+        mesh_chunks_payload.append(
+            {"id": c.chunk_id, "cx": c.chunk_id, "cy": 0, "bbox_min": lo, "bbox_max": hi}
+        )
+
+    # 4. Pre-cache novel-view rays on GPU
+    init_elev_min = float(args.render_elev_min) if args.render_elev_min is not None else float(train_sensor.elevation_min_deg)
+    init_elev_max = float(args.render_elev_max) if args.render_elev_max is not None else float(train_sensor.elevation_max_deg)
+    init_channels = int(args.render_channels) if args.render_channels is not None else int(train_sensor.num_detectors)
+
+    def build_render_rays(
+        elev_min: float,
+        elev_max: float,
+        num_channels: int,
+        sensor_pos: Optional[List[float]] = None,
+    ):
+        rs = LidarProjectionModel(
+            elevation_min=elev_min,
+            elevation_max=elev_max,
+            num_detectors=num_channels,
+            num_azimuth=args.render_azimuth,
+            max_range=train_sensor.max_range,
+        )
+        pos = sensor_pos if sensor_pos is not None else args.render_pos
+        ro_np, rd_np = rs.get_rays(sensor_position=pos, flatten=True)
+        return (
+            torch.from_numpy(ro_np).float().to(device),
+            torch.from_numpy(rd_np).float().to(device),
+            (rs.num_detectors, rs.num_azimuth),
+        )
+
+    render_rays_o, render_rays_d, render_grid_shape = build_render_rays(
+        init_elev_min, init_elev_max, init_channels, args.render_pos
+    )
+
+    param_bytes = sum(
+        sum(p.numel() * p.element_size() for p in c.model.parameters()) for c in mgr.chunks
+    )
+    buf_bytes = sum(
+        sum(b.numel() * b.element_size() for b in c.model.buffers()) for c in mgr.chunks
+    )
+    total_params = sum(sum(p.numel() for p in c.model.parameters()) for c in mgr.chunks)
+    model_mem_mb = (param_bytes + buf_bytes) / 1e6
+    model_mem_str = f"{len(mgr.chunks)} chunks • {model_mem_mb:.1f} MB ({total_params / 1e6:.2f}M params)"
+
+    mesh_library: Dict[str, Any] = {}
+    mesh_paths = sorted({
+        o["mesh_path"] for o in scene_cfg.get("scene_objects", [])
+        if o.get("type") == "mesh" and o.get("mesh_path")
+    })
+    if mesh_paths:
+        from assets.primitives import load_obj_mesh
+        for mp in mesh_paths:
+            p = Path(mp)
+            if not p.is_file():
+                p = Path(__file__).resolve().parent / mp
+            if p.is_file():
+                v_m, f_m = load_obj_mesh(p)
+                mesh_library[mp] = {
+                    "verts": np.round(v_m.reshape(-1), 4).tolist(),
+                    "faces": f_m.reshape(-1).tolist(),
+                }
+
+    scene_payload = {
+        "model": "submap-hash",
+        "model_mem_mb": model_mem_mb,
+        "model_mem_str": model_mem_str,
+        "s_max": eff_s_max,
+        "render_pos": args.render_pos,
+        "no_gt_scene": args.no_gt_scene,
+        "gt_style": args.gt_style,
+        "point_style": args.point_style,
+        "color_by": args.color_by,
+        "render_elev_min": init_elev_min,
+        "render_elev_max": init_elev_max,
+        "render_channels": init_channels,
+        "mesh_iso": args.mesh_iso,
+        "clump_isolate": args.clump_isolate,
+        "mask_unobserved": not args.no_mask_unobserved,
+        "show_unobserved": args.show_unobserved,
+        "mesh_res": args.mesh_res,
+        "mesh_chunk_size": 2.0 * bound,
+        "mesh_ncx": len(mgr.chunks),
+        "mesh_ncy": 1,
+        "mesh_chunks": mesh_chunks_payload,
+        "scene_objects": scene_cfg.get("scene_objects", []),
+        "mesh_library": mesh_library,
+    }
+    state = LiveServerState(scene_payload=scene_payload, args=args)
+    server = start_http_server(state, args.host, args.port)
+    url = f"http://{args.host}:{server.server_port}"
+    print(f"\n>>> Live 3D Submap Viewer running at: {url}  (Ctrl+C to stop) <<<\n", flush=True)
+    if not args.no_browser:
+        webbrowser.open(url)
+
+    chunk_vol_cache: Dict[int, Dict[str, Any]] = {}
+    chunk_mesh_cache: Dict[int, Dict[str, Any]] = {}
+    dummy_probe_o = torch.zeros((1, 3), device=device, dtype=torch.float32)
+    dummy_probe_d = torch.tensor([[1.0, 0.0, 0.0]], device=device, dtype=torch.float32)
+
+    def _publish_combined_submaps(iso: float, res: int, epoch_float: float, mesh_ms: float) -> None:
+        v_list, n_list, r_list, d_list, i_list = [], [], [], [], []
+        v_off = 0
+        r_off = 0
+        for cid, entry in chunk_mesh_cache.items():
+            cv_loc = entry["verts_local"]
+            ci = entry["indices"]
+            if len(cv_loc) == 0 or len(ci) == 0:
+                continue
+            c = mgr.get_chunk(cid)
+            T_np = c.T_world_from_kf.detach().cpu().numpy()
+            R_np, t_np = T_np[:3, :3], T_np[:3, 3]
+            cv_w = (cv_loc @ R_np.T + t_np).astype(np.float32, copy=False)
+            cn_w = (entry["norms_local"] @ R_np.T).astype(np.float32, copy=False)
+            v_list.append(cv_w)
+            n_list.append(cn_w)
+            cr = entry["regions"]
+            r_list.append(cr + np.uint32(r_off))
+            d_list.append(entry["densities"])
+            i_list.append(ci + np.uint32(v_off))
+            v_off += len(cv_w)
+            r_off += int(cr.max()) + 1 if len(cr) > 0 else 1
+
+        if v_list:
+            verts = np.ascontiguousarray(np.concatenate(v_list, axis=0), dtype=np.float32)
+            norms = np.ascontiguousarray(np.concatenate(n_list, axis=0), dtype=np.float32)
+            regions = np.ascontiguousarray(np.concatenate(r_list, axis=0), dtype=np.uint32)
+            densities = np.ascontiguousarray(np.concatenate(d_list, axis=0), dtype=np.float32)
+            indices = np.ascontiguousarray(np.concatenate(i_list, axis=0), dtype=np.uint32)
+        else:
+            verts = np.empty((0, 3), dtype=np.float32)
+            norms = np.empty((0, 3), dtype=np.float32)
+            regions = np.empty((0,), dtype=np.uint32)
+            densities = np.empty((0,), dtype=np.float32)
+            indices = np.empty((0,), dtype=np.uint32)
+
+        state.publish_mesh(
+            verts=verts,
+            norms=norms,
+            regions=regions,
+            densities=densities,
+            indices=indices,
+            mesh_ms=mesh_ms,
+            iso_level=iso,
+            grid_res=res,
+            epoch_float=epoch_float,
+        )
+
+    def push_unobs(epoch_float: float) -> None:
+        with state.lock:
+            enabled = state.unobs_enabled
+        if not enabled:
+            return
+        verts, norms, indices, obs_pct = vis_grid.extract_unobserved_mesh_vtk()
+        state.publish_unobs(
+            verts=verts,
+            norms=norms,
+            indices=indices,
+            observed_pct=obs_pct,
+            epoch_float=epoch_float,
+        )
+
+    def push_mesh(epoch_float: float, step: int, force_eval: bool = False) -> None:
+        with state.lock:
+            enabled = state.mesh_enabled
+            iso = state.mesh_iso
+            clump = state.clump_isolate
+            mask_unobs = state.mask_unobserved
+            res = state.mesh_res
+            cur_pos = list(state.render_pos)
+        if not enabled:
+            return
+
+        order = spiral_submap_order(mgr.chunks, cur_pos, ring_step=submap_cfg.spawn_dist)
+        t_m0 = time.perf_counter()
+        use_sparse = res > 128
+        target_mode = "sparse" if use_sparse else "dense"
+        any_updated = False
+
+        for c in order:
+            if (
+                state.stop_event.is_set()
+                or state.reset_event.is_set()
+                or state.mesh_dirty_event.is_set()
+                or state.sensor_dirty_event.is_set()
+            ):
+                break
+            cid = c.chunk_id
+            m_entry = chunk_mesh_cache.get(cid)
+            if (
+                not force_eval
+                and m_entry is not None
+                and m_entry["mode"] == target_mode
+                and m_entry["step"] == step
+                and m_entry["res"] == res
+                and m_entry["iso"] == iso
+                and m_entry["clump"] == clump
+                and m_entry["mask_unobs"] == mask_unobs
+            ):
+                continue
+
+            v_entry = chunk_vol_cache.get(cid)
+            need_vol = (
+                force_eval
+                or v_entry is None
+                or v_entry["mode"] != target_mode
+                or v_entry["step"] != step
+                or v_entry["res"] != res
+            )
+            cb = c.core_bound
+            cz = float(c.center_world[2].item())
+            lz0 = max(-cb, float(mesh_bbox_min[2]) - cz)
+            lz1 = min(cb, float(mesh_bbox_max[2]) - cz)
+            if lz1 <= lz0 + 0.25:
+                lz0, lz1 = -cb, cb
+            lb_min = (-cb, -cb, lz0)
+            lb_max = (cb, cb, lz1)
+
+            if use_sparse:
+                if need_vol:
+                    sp = eval_hash_3d_blocks_knotflow_gpu(
+                        model=c.model,
+                        bbox_min=lb_min,
+                        bbox_max=lb_max,
+                        probe_rays_o=dummy_probe_o,
+                        probe_rays_d=dummy_probe_d,
+                        grid_res=res,
+                        device=device,
+                    )
+                    if sp is None:
+                        continue
+                    v_entry = {
+                        "mode": "sparse",
+                        "sparse": sp,
+                        "origin": sp["origin"],
+                        "spacing": sp["spacing"],
+                        "step": step,
+                        "res": res,
+                    }
+                    chunk_vol_cache[cid] = v_entry
+                sp = v_entry["sparse"]
+                obs_masks = (
+                    vis_grid.sample_observed_blocks(
+                        sp["blocks"],
+                        sp["dims"],
+                        sp["spacing"],
+                        sp["block_size"],
+                        sub_origin=sp["origin"],
+                        T_world_from_local=c.T_world_from_kf,
+                    )
+                    if mask_unobs
+                    else None
+                )
+                verts_l, norms_l, regions, indices = run_marching_cubes_blocks_vtk(
+                    blocks=sp["blocks"],
+                    dims=sp["dims"],
+                    origin=sp["origin"],
+                    spacing=sp["spacing"],
+                    block_size=sp["block_size"],
+                    iso_level=iso,
+                    clump_isolate=clump,
+                    obs_masks=obs_masks,
+                )
+            else:
+                if need_vol:
+                    vol_out = eval_hash_3d_volume_gpu(
+                        model=c.model,
+                        bbox_min=lb_min,
+                        bbox_max=lb_max,
+                        grid_res=res,
+                        device=device,
+                    )
+                    if vol_out is None:
+                        continue
+                    v_smooth, v_wide, origin, spacing = vol_out
+                    v_entry = {
+                        "mode": "dense",
+                        "v_smooth": v_smooth,
+                        "v_wide": v_wide,
+                        "origin": origin,
+                        "spacing": spacing,
+                        "step": step,
+                        "res": res,
+                    }
+                    chunk_vol_cache[cid] = v_entry
+                vol_eff = np.clip(
+                    v_entry["v_smooth"] - (clump * 0.75) * v_entry["v_wide"],
+                    0.0,
+                    1.0,
+                ).astype(np.float32, copy=False)
+                if mask_unobs:
+                    obs_mask = vis_grid.get_observed_mask_oriented_box(
+                        lb_min, lb_max, vol_eff.shape, c.T_world_from_kf
+                    )
+                    vol_eff = vol_eff * obs_mask
+                vol_eff[:, :, 0] = 0.0
+                vol_eff[:, :, -1] = 0.0
+                verts_l, norms_l, regions, indices = run_marching_cubes_vtk(
+                    vol_eff,
+                    v_entry["origin"],
+                    v_entry["spacing"],
+                    iso_level=iso,
+                )
+
+            densities = eval_mesh_vertex_densities_gpu(
+                model=c.model,
+                verts=verts_l,
+                norms=norms_l,
+                spacing=v_entry["spacing"],
+                device=device,
+            )
+            chunk_mesh_cache[cid] = {
+                "mode": target_mode,
+                "step": step,
+                "res": res,
+                "iso": iso,
+                "clump": clump,
+                "mask_unobs": mask_unobs,
+                "verts_local": verts_l,
+                "norms_local": norms_l,
+                "regions": regions,
+                "densities": densities,
+                "indices": indices,
+            }
+            any_updated = True
+            mesh_ms = (time.perf_counter() - t_m0) * 1000.0
+            _publish_combined_submaps(iso=iso, res=res, epoch_float=epoch_float, mesh_ms=mesh_ms)
+
+        if not any_updated and force_eval:
+            mesh_ms = (time.perf_counter() - t_m0) * 1000.0
+            _publish_combined_submaps(iso=iso, res=res, epoch_float=epoch_float, mesh_ms=mesh_ms)
+
+    def push_render(
+        epoch_float: float,
+        step: int,
+        loss_val: float,
+        rps: float,
+        status: str,
+        append_loss: bool = True,
+    ) -> None:
+        nonlocal render_rays_o, render_rays_d, render_grid_shape
+        aux_only_dirty = (
+            (state.mesh_dirty_event.is_set() or state.unobs_dirty_event.is_set())
+            and not state.sensor_dirty_event.is_set()
+        )
+        if state.mesh_dirty_event.is_set():
+            state.mesh_dirty_event.clear()
+        if state.unobs_dirty_event.is_set():
+            state.unobs_dirty_event.clear()
+        if state.sensor_dirty_event.is_set():
+            state.sensor_dirty_event.clear()
+            with state.lock:
+                emin = state.render_elev_min
+                emax = state.render_elev_max
+                ch = state.render_channels
+                spos = list(state.render_pos)
+            render_rays_o, render_rays_d, render_grid_shape = build_render_rays(emin, emax, ch, spos)
+        with state.lock:
+            method = state.render_method
+            cur_pos = list(state.render_pos)
+        if not (aux_only_dirty and not append_loss):
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t_r0 = time.perf_counter()
+            # Render novel view across the occupied chunk + surrounding/perimeter ring via Beer-Lambert chaining
+            pts, norms, rngs, probs, local_probs = render_submap_cloud_fast_gpu(
+                chunks=mgr.chunks,
+                render_rays_o=render_rays_o,
+                render_rays_d=render_rays_d,
+                grid_shape=render_grid_shape,
+                method=method,
+                threshold=args.threshold,
+                non_return_threshold=args.non_return_threshold,
+                batch_size=args.batch_size,
+            )
+            render_ms = (time.perf_counter() - t_r0) * 1000.0
+            state.publish(
+                pts=pts,
+                norms=norms,
+                rngs=rngs,
+                probs=probs,
+                local_probs=local_probs,
+                epoch_float=epoch_float,
+                total_epochs=args.epochs,
+                step=step,
+                loss_val=loss_val,
+                rays_per_sec=rps,
+                render_ms=render_ms,
+                status=status,
+                append_loss=append_loss,
+            )
+        push_mesh(epoch_float, step)
+        push_unobs(epoch_float)
+
+    # 5. Round-robin training across all keyframe chunks
+    total_train_steps = max(1, args.epochs * steps_per_epoch)
+    use_ctf = not args.no_coarse_to_fine
+    ctf_steps = max(1.0, float(submap_cfg.ctf_end_frac) * total_train_steps)
+
+    def _reset_all_chunks() -> Tuple[Dict[int, torch.optim.Optimizer], Dict[int, torch.optim.lr_scheduler.LRScheduler]]:
+        opts: Dict[int, torch.optim.Optimizer] = {}
+        scheds: Dict[int, torch.optim.lr_scheduler.LRScheduler] = {}
+        fused_ok = device.type == "cuda"
+        t_max = max(1, args.epochs)
+        for c in mgr.chunks:
+            opt = torch.optim.Adam(
+                c.model.parameter_groups(lr_mlp=args.lr_mlp, lr_hash=args.lr_hash),
+                eps=1e-15,
+                fused=fused_ok,
+            )
+            sched = torch.optim.lr_scheduler.LambdaLR(
+                opt,
+                lr_lambda=lambda ep: 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, ep / t_max))),
+            )
+            c.optimizer = opt
+            opts[c.chunk_id] = opt
+            scheds[c.chunk_id] = sched
+            if use_ctf:
+                c.model.set_coarse_to_fine_progress(0.0)
+            else:
+                c.model.hash_grid.set_active_levels(c.model.hash_grid.n_levels)
+        return opts, scheds
+
+    try:
+        while not state.stop_event.is_set():
+            optimizers, schedulers = _reset_all_chunks()
+            global_step = 0
+            last_loss = float("nan")
+            last_rps = 0.0
+            with state.lock:
+                state.loss_history.clear()
+            chunk_vol_cache.clear()
+            chunk_mesh_cache.clear()
+            push_render(0.0, 0, float("nan"), 0.0, "Untrained", append_loss=False)
+
+            restarted = False
+            for epoch in range(args.epochs):
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                epoch_t0 = time.perf_counter()
+                window_t0 = epoch_t0
+                window_rays = 0
+                window_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                window_batches = 0
+                epoch_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                epoch_rays = 0
+                epoch_batches = 0
+
+                iters = {c.chunk_id: iter(chunk_batchers[c.chunk_id]) for c in mgr.chunks}
+                active_ids = [c.chunk_id for c in mgr.chunks]
+                for c in mgr.chunks:
+                    c.model.train()
+
+                while active_ids:
+                    next_active: List[int] = []
+                    for cid in active_ids:
+                        if state.reset_event.is_set():
+                            state.reset_event.clear()
+                            state.pause_event.clear()
+                            for c_r in mgr.chunks:
+                                c_r.model.reset_weights()
+                            print("\n[Reset] All chunk weights re-initialized — restarting from Epoch 0.", flush=True)
+                            restarted = True
+                            break
+
+                        while state.pause_event.is_set():
+                            if state.reset_event.is_set():
+                                break
+                            if state.rerender_event.is_set():
+                                state.rerender_event.clear()
+                                push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Paused", append_loss=False)
+                            time.sleep(0.05)
+
+                        if state.reset_event.is_set():
+                            state.reset_event.clear()
+                            state.pause_event.clear()
+                            for c_r in mgr.chunks:
+                                c_r.model.reset_weights()
+                            restarted = True
+                            break
+
+                        try:
+                            batch = next(iters[cid])
+                        except StopIteration:
+                            continue
+                        next_active.append(cid)
+
+                        c = mgr.get_chunk(cid)
+                        opt = optimizers[cid]
+                        ctf_prog = min(1.0, global_step / ctf_steps)
+                        if use_ctf:
+                            c.model.set_coarse_to_fine_progress(ctf_prog)
+
+                        opt.zero_grad(set_to_none=True)
+                        ray_o = batch["ray_o"]
+                        ray_d = batch["ray_d"]
+                        hit_range = batch["hit_range"]
+                        hit_mask = batch["hit_mask"]
+
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                            _, _, round_outputs, p_hit = c.model(ray_o, ray_d)
+
+                        loss = compute_hash_sck_loss(
+                            round_outputs=round_outputs,
+                            hit_range=hit_range,
+                            p_hit=p_hit,
+                            hit_mask=hit_mask,
+                            lambda_raydrop=args.lambda_raydrop,
+                            lambda_sky_cdf=args.lambda_sky_cdf,
+                            s_max=c.model.s_max,
+                        )
+                        if (global_step % c.model.reg_every) == 0:
+                            reg_scale = float(c.model.reg_every)
+                            if c.model.lambda_curv > 0.0:
+                                curv_eps = c.model.curv_eps_start + ctf_prog * (
+                                    c.model.curv_eps_end - c.model.curv_eps_start
+                                )
+                                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                    loss_curv = compute_3d_curvature_loss(
+                                        model=c.model,
+                                        ray_o=ray_o,
+                                        ray_d=ray_d,
+                                        hit_range=hit_range,
+                                        hit_mask=hit_mask,
+                                        num_samples=c.model.curv_samples,
+                                        eps=curv_eps,
+                                        s_max=c.model.s_max,
+                                    )
+                                loss = loss + (reg_scale * c.model.lambda_curv) * loss_curv
+                            if c.model.lambda_hash_l2 > 0.0:
+                                loss = loss + (reg_scale * c.model.lambda_hash_l2) * c.model.fine_hash_l2_loss()
+
+                        loss.backward()
+                        opt.step()
+
+                        loss_det = loss.detach()
+                        epoch_loss_gpu += loss_det
+                        window_loss_gpu += loss_det
+                        window_batches += 1
+                        epoch_batches += 1
+                        window_rays += ray_o.shape[0]
+                        epoch_rays += ray_o.shape[0]
+                        global_step += 1
+
+                        if global_step % vis_every_steps == 0 or state.rerender_event.is_set():
+                            state.rerender_event.clear()
+                            if device.type == "cuda":
+                                torch.cuda.synchronize()
+                            now = time.perf_counter()
+                            last_rps = window_rays / max(now - window_t0, 1e-6)
+                            last_loss = (window_loss_gpu / max(1, window_batches)).item()
+                            push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Training")
+                            if device.type == "cuda":
+                                torch.cuda.synchronize()
+                            window_t0 = time.perf_counter()
+                            window_rays = 0
+                            window_loss_gpu.zero_()
+                            window_batches = 0
+
+                    if restarted:
+                        break
+                    active_ids = next_active
+
+                if restarted:
+                    break
+
+                for sched in schedulers.values():
+                    sched.step()
+
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                ep_time = time.perf_counter() - epoch_t0
+                ep_loss = (epoch_loss_gpu / max(1, epoch_batches)).item()
+                ep_rps = epoch_rays / max(ep_time, 1e-6)
+                last_loss = ep_loss
+                last_rps = ep_rps
+                print(
+                    f"[Submap] Epoch [{epoch + 1:02d}/{args.epochs:02d}] - "
+                    f"Loss: {ep_loss:.6f} | {ep_time:.2f}s ({ep_rps:,.0f} rays/s) | {len(mgr.chunks)} chunks",
+                    flush=True,
+                )
+
+            if restarted:
+                continue
+
+            push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Complete", append_loss=False)
+            if args.save_checkpoint:
+                ckpt_path = Path(args.save_checkpoint)
+                ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        c.chunk_id: {
+                            "T_world_from_kf": c.T_world_from_kf.detach().cpu(),
+                            "bound": c.bound,
+                            "core_bound": c.core_bound,
+                            "state_dict": c.model.state_dict(),
+                        }
+                        for c in mgr.chunks
+                    },
+                    ckpt_path,
+                )
+                print(f"Saved {len(mgr.chunks)} submap chunks -> {ckpt_path}", flush=True)
+
+            if args.exit_on_finish:
+                break
+
+            print(f"Training complete! Submap viewer live at {url} (press R to retrain, Ctrl+C to exit).", flush=True)
+            while not state.stop_event.is_set():
+                if state.reset_event.is_set():
+                    state.reset_event.clear()
+                    state.pause_event.clear()
+                    for c_r in mgr.chunks:
+                        c_r.model.reset_weights()
+                    print("\n[Reset] All chunk weights re-initialized — restarting from Epoch 0.", flush=True)
+                    break
+                if state.rerender_event.is_set():
+                    state.rerender_event.clear()
+                    push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Complete", append_loss=False)
+                time.sleep(0.1)
+    except KeyboardInterrupt:
+        print("\nShutting down live submap viewer...", flush=True)
+    finally:
+        state.stop_event.set()
+        server.shutdown()
 
 
 def main() -> None:
@@ -2980,6 +4348,21 @@ def main() -> None:
         f"({(hit_masks > 0).mean() * 100:.1f}% hits)",
         flush=True,
     )
+
+    if args.submap:
+        run_submap_live(
+            args=args,
+            device=device,
+            amp_enabled=amp_enabled,
+            data_dir=data_dir,
+            rays_o=rays_o,
+            rays_d=rays_d,
+            hit_ranges=hit_ranges,
+            hit_masks=hit_masks,
+            scene_cfg=scene_cfg,
+            train_sensor=train_sensor,
+        )
+        return
 
     dataloader = GPURayBatcher(
         rays_o=rays_o,
@@ -3092,7 +4475,12 @@ def main() -> None:
     init_elev_max = float(args.render_elev_max) if args.render_elev_max is not None else float(train_sensor.elevation_max_deg)
     init_channels = int(args.render_channels) if args.render_channels is not None else int(train_sensor.num_detectors)
 
-    def build_render_rays(elev_min: float, elev_max: float, num_channels: int):
+    def build_render_rays(
+        elev_min: float,
+        elev_max: float,
+        num_channels: int,
+        sensor_pos: Optional[List[float]] = None,
+    ):
         rs = LidarProjectionModel(
             elevation_min=elev_min,
             elevation_max=elev_max,
@@ -3100,7 +4488,8 @@ def main() -> None:
             num_azimuth=args.render_azimuth,
             max_range=train_sensor.max_range,
         )
-        ro_np, rd_np = rs.get_rays(sensor_position=args.render_pos, flatten=True)
+        pos = sensor_pos if sensor_pos is not None else args.render_pos
+        ro_np, rd_np = rs.get_rays(sensor_position=pos, flatten=True)
         return (
             torch.from_numpy(ro_np).float().to(device),
             torch.from_numpy(rd_np).float().to(device),
@@ -3108,7 +4497,7 @@ def main() -> None:
         )
 
     render_rays_o, render_rays_d, render_grid_shape = build_render_rays(
-        init_elev_min, init_elev_max, init_channels
+        init_elev_min, init_elev_max, init_channels, args.render_pos
     )
     print(
         f"Live render viewpoint: {args.render_pos} "
@@ -3118,6 +4507,18 @@ def main() -> None:
     )
 
     # 4. Start Three.js HTTP server + online GPU 3D visibility tracker + knot-flow probe rays
+    mesh_chunks, mesh_ncx, mesh_ncy = compute_mesh_chunks(
+        mesh_bbox_min, mesh_bbox_max, args.mesh_chunk_size
+    )
+    chunk_lookup: Dict[Tuple[int, int], Dict[str, Any]] = {
+        (c["cx"], c["cy"]): c for c in mesh_chunks
+    }
+    print(
+        f"Marching Cubes chunk grid: {mesh_ncx}x{mesh_ncy} = {len(mesh_chunks)} chunk(s) "
+        f"(chunk_size={args.mesh_chunk_size:g}m)",
+        flush=True,
+    )
+
     kf_probe_rays_o, kf_probe_rays_d = build_knotflow_probe_rays(
         bbox_min=mesh_bbox_min,
         bbox_max=mesh_bbox_max,
@@ -3133,16 +4534,8 @@ def main() -> None:
         samples_per_ray=48,
         device=device,
     )
-    cached_vol_info: Dict[str, Any] = {
-        "mode": None,
-        "v_smooth": None,
-        "v_wide": None,
-        "sparse": None,
-        "origin": None,
-        "spacing": None,
-        "step": -1,
-        "res": -1,
-    }
+    chunk_vol_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    chunk_mesh_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
 
     param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
     buf_bytes = sum(b.numel() * b.element_size() for b in model.buffers())
@@ -3186,6 +4579,10 @@ def main() -> None:
         "mask_unobserved": not args.no_mask_unobserved,
         "show_unobserved": args.show_unobserved,
         "mesh_res": args.mesh_res,
+        "mesh_chunk_size": args.mesh_chunk_size,
+        "mesh_ncx": mesh_ncx,
+        "mesh_ncy": mesh_ncy,
+        "mesh_chunks": mesh_chunks,
         "scene_objects": scene_cfg.get("scene_objects", []),
         "mesh_library": mesh_library,
     }
@@ -3210,131 +4607,46 @@ def main() -> None:
             epoch_float=epoch_float,
         )
 
-    def push_mesh(epoch_float: float, step: int, force_eval: bool = False) -> None:
-        with state.lock:
-            enabled = state.mesh_enabled
-            iso = state.mesh_iso
-            clump = state.clump_isolate
-            mask_unobs = state.mask_unobserved
-            res = state.mesh_res
-        if not enabled:
-            return
-        t_m0 = time.perf_counter()
-        use_sparse = res > 128
-        target_mode = "sparse" if use_sparse else "dense"
-        has_cache = (
-            cached_vol_info["sparse"] is not None
-            if use_sparse
-            else cached_vol_info["v_smooth"] is not None
-        )
-        need_vol = (
-            force_eval
-            or not has_cache
-            or cached_vol_info["mode"] != target_mode
-            or cached_vol_info["step"] != step
-            or cached_vol_info["res"] != res
-        )
+    def _publish_combined_chunks(
+        iso: float,
+        res: int,
+        epoch_float: float,
+        mesh_ms: float,
+    ) -> None:
+        v_list: List[np.ndarray] = []
+        n_list: List[np.ndarray] = []
+        r_list: List[np.ndarray] = []
+        d_list: List[np.ndarray] = []
+        i_list: List[np.ndarray] = []
+        v_off = 0
+        r_off = 0
+        for entry in chunk_mesh_cache.values():
+            cv = entry["verts"]
+            ci = entry["indices"]
+            if len(cv) == 0 or len(ci) == 0:
+                continue
+            v_list.append(cv)
+            n_list.append(entry["norms"])
+            cr = entry["regions"]
+            r_list.append(cr + np.uint32(r_off))
+            d_list.append(entry["densities"])
+            i_list.append(ci + np.uint32(v_off))
+            v_off += len(cv)
+            r_off += int(cr.max()) + 1 if len(cr) > 0 else 1
 
-        if use_sparse:
-            if need_vol:
-                sparse_out = eval_hash_3d_blocks_knotflow_gpu(
-                    model=model,
-                    bbox_min=mesh_bbox_min,
-                    bbox_max=mesh_bbox_max,
-                    probe_rays_o=kf_probe_rays_o,
-                    probe_rays_d=kf_probe_rays_d,
-                    grid_res=res,
-                    device=device,
-                )
-                if sparse_out is None:
-                    return
-                cached_vol_info["mode"] = "sparse"
-                cached_vol_info["sparse"] = sparse_out
-                cached_vol_info["v_smooth"] = None
-                cached_vol_info["v_wide"] = None
-                cached_vol_info["origin"] = sparse_out["origin"]
-                cached_vol_info["spacing"] = sparse_out["spacing"]
-                cached_vol_info["step"] = step
-                cached_vol_info["res"] = res
-                pct = 100.0 * sparse_out["n_active_blocks"] / max(1, sparse_out["n_total_blocks"])
-                print(
-                    f"  [KnotFlow MC {res}³] Active blocks: "
-                    f"{sparse_out['n_active_blocks']}/{sparse_out['n_total_blocks']} ({pct:.1f}%, "
-                    f"+{sparse_out['n_kf_only_blocks']} knot-flow-only)",
-                    flush=True,
-                )
-
-            sp = cached_vol_info["sparse"]
-            obs_masks = (
-                vis_grid.sample_observed_blocks(
-                    sp["blocks"], sp["dims"], sp["spacing"], sp["block_size"]
-                )
-                if (mask_unobs and step > 0)
-                else None
-            )
-            verts, norms, regions, indices = run_marching_cubes_blocks_vtk(
-                blocks=sp["blocks"],
-                dims=sp["dims"],
-                origin=sp["origin"],
-                spacing=sp["spacing"],
-                block_size=sp["block_size"],
-                iso_level=iso,
-                clump_isolate=clump,
-                obs_masks=obs_masks,
-            )
+        if v_list:
+            verts = np.ascontiguousarray(np.concatenate(v_list, axis=0), dtype=np.float32)
+            norms = np.ascontiguousarray(np.concatenate(n_list, axis=0), dtype=np.float32)
+            regions = np.ascontiguousarray(np.concatenate(r_list, axis=0), dtype=np.uint32)
+            densities = np.ascontiguousarray(np.concatenate(d_list, axis=0), dtype=np.float32)
+            indices = np.ascontiguousarray(np.concatenate(i_list, axis=0), dtype=np.uint32)
         else:
-            if need_vol:
-                vol_out = eval_hash_3d_volume_gpu(
-                    model=model,
-                    bbox_min=mesh_bbox_min,
-                    bbox_max=mesh_bbox_max,
-                    grid_res=res,
-                    device=device,
-                )
-                if vol_out is None:
-                    return
-                v_smooth, v_wide, origin, spacing = vol_out
-                cached_vol_info["mode"] = "dense"
-                cached_vol_info["sparse"] = None
-                cached_vol_info["v_smooth"] = v_smooth
-                cached_vol_info["v_wide"] = v_wide
-                cached_vol_info["origin"] = origin
-                cached_vol_info["spacing"] = spacing
-                cached_vol_info["step"] = step
-                cached_vol_info["res"] = res
+            verts = np.empty((0, 3), dtype=np.float32)
+            norms = np.empty((0, 3), dtype=np.float32)
+            regions = np.empty((0,), dtype=np.uint32)
+            densities = np.empty((0,), dtype=np.float32)
+            indices = np.empty((0,), dtype=np.uint32)
 
-            # Difference-of-Gaussians local peak sharpening: suppresses broad low-density
-            # shadow bridges / blind-cone humps so foreground objects isolate cleanly from walls
-            vol_eff = np.clip(
-                cached_vol_info["v_smooth"] - (clump * 0.75) * cached_vol_info["v_wide"],
-                0.0,
-                1.0,
-            ).astype(np.float32, copy=False)
-            if mask_unobs and step > 0:
-                obs_mask = vis_grid.get_observed_mask_numpy(vol_eff.shape)
-                vol_eff = vol_eff * obs_mask
-            # Zero outer 1-voxel shell so Marching Cubes closes cleanly at bbox walls
-            vol_eff[0, :, :] = 0.0
-            vol_eff[-1, :, :] = 0.0
-            vol_eff[:, 0, :] = 0.0
-            vol_eff[:, -1, :] = 0.0
-            vol_eff[:, :, 0] = 0.0
-            vol_eff[:, :, -1] = 0.0
-
-            verts, norms, regions, indices = run_marching_cubes_vtk(
-                vol_eff,
-                cached_vol_info["origin"],
-                cached_vol_info["spacing"],
-                iso_level=iso,
-            )
-        densities = eval_mesh_vertex_densities_gpu(
-            model=model,
-            verts=verts,
-            norms=norms,
-            spacing=cached_vol_info["spacing"],
-            device=device,
-        )
-        mesh_ms = (time.perf_counter() - t_m0) * 1000.0
         state.publish_mesh(
             verts=verts,
             norms=norms,
@@ -3346,6 +4658,189 @@ def main() -> None:
             grid_res=res,
             epoch_float=epoch_float,
         )
+
+    def push_mesh(epoch_float: float, step: int, force_eval: bool = False) -> None:
+        with state.lock:
+            enabled = state.mesh_enabled
+            iso = state.mesh_iso
+            clump = state.clump_isolate
+            mask_unobs = state.mask_unobserved
+            res = state.mesh_res
+            cur_pos = list(state.render_pos)
+        if not enabled:
+            return
+
+        # Determine which chunk the virtual sensor currently occupies and spiral outward
+        gx0, gy0, _ = mesh_bbox_min
+        gx1, gy1, _ = mesh_bbox_max
+        csx = max(gx1 - gx0, 1e-3) / mesh_ncx
+        csy = max(gy1 - gy0, 1e-3) / mesh_ncy
+        start_cx = int(math.floor((cur_pos[0] - gx0) / csx))
+        start_cy = int(math.floor((cur_pos[1] - gy0) / csy))
+        order = spiral_chunk_order(mesh_ncx, mesh_ncy, start_cx, start_cy)
+
+        t_m0 = time.perf_counter()
+        use_sparse = res > 128
+        target_mode = "sparse" if use_sparse else "dense"
+        any_updated = False
+
+        for cx, cy in order:
+            if (
+                state.stop_event.is_set()
+                or state.reset_event.is_set()
+                or state.mesh_dirty_event.is_set()
+                or state.sensor_dirty_event.is_set()
+            ):
+                break
+
+            cinfo = chunk_lookup[(cx, cy)]
+            cb_min = cinfo["bbox_min"]
+            cb_max = cinfo["bbox_max"]
+            m_entry = chunk_mesh_cache.get((cx, cy))
+            if (
+                not force_eval
+                and m_entry is not None
+                and m_entry["mode"] == target_mode
+                and m_entry["step"] == step
+                and m_entry["res"] == res
+                and m_entry["iso"] == iso
+                and m_entry["clump"] == clump
+                and m_entry["mask_unobs"] == mask_unobs
+            ):
+                continue
+
+            v_entry = chunk_vol_cache.get((cx, cy))
+            need_vol = (
+                force_eval
+                or v_entry is None
+                or v_entry["mode"] != target_mode
+                or v_entry["step"] != step
+                or v_entry["res"] != res
+            )
+
+            if use_sparse:
+                if need_vol:
+                    sparse_out = eval_hash_3d_blocks_knotflow_gpu(
+                        model=model,
+                        bbox_min=cb_min,
+                        bbox_max=cb_max,
+                        probe_rays_o=kf_probe_rays_o,
+                        probe_rays_d=kf_probe_rays_d,
+                        grid_res=res,
+                        device=device,
+                    )
+                    if sparse_out is None:
+                        return
+                    v_entry = {
+                        "mode": "sparse",
+                        "sparse": sparse_out,
+                        "origin": sparse_out["origin"],
+                        "spacing": sparse_out["spacing"],
+                        "step": step,
+                        "res": res,
+                    }
+                    chunk_vol_cache[(cx, cy)] = v_entry
+
+                sp = v_entry["sparse"]
+                obs_masks = (
+                    vis_grid.sample_observed_blocks(
+                        sp["blocks"],
+                        sp["dims"],
+                        sp["spacing"],
+                        sp["block_size"],
+                        sub_origin=sp["origin"],
+                    )
+                    if (mask_unobs and step > 0)
+                    else None
+                )
+                verts, norms, regions, indices = run_marching_cubes_blocks_vtk(
+                    blocks=sp["blocks"],
+                    dims=sp["dims"],
+                    origin=sp["origin"],
+                    spacing=sp["spacing"],
+                    block_size=sp["block_size"],
+                    iso_level=iso,
+                    clump_isolate=clump,
+                    obs_masks=obs_masks,
+                )
+            else:
+                if need_vol:
+                    vol_out = eval_hash_3d_volume_gpu(
+                        model=model,
+                        bbox_min=cb_min,
+                        bbox_max=cb_max,
+                        grid_res=res,
+                        device=device,
+                    )
+                    if vol_out is None:
+                        return
+                    v_smooth, v_wide, origin, spacing = vol_out
+                    v_entry = {
+                        "mode": "dense",
+                        "v_smooth": v_smooth,
+                        "v_wide": v_wide,
+                        "origin": origin,
+                        "spacing": spacing,
+                        "step": step,
+                        "res": res,
+                    }
+                    chunk_vol_cache[(cx, cy)] = v_entry
+
+                vol_eff = np.clip(
+                    v_entry["v_smooth"] - (clump * 0.75) * v_entry["v_wide"],
+                    0.0,
+                    1.0,
+                ).astype(np.float32, copy=False)
+                if mask_unobs and step > 0:
+                    obs_mask = vis_grid.get_observed_mask_subbox(cb_min, cb_max, vol_eff.shape)
+                    vol_eff = vol_eff * obs_mask
+                # Zero ONLY global outer bbox walls (not internal chunk seams)
+                if cx == 0:
+                    vol_eff[0, :, :] = 0.0
+                if cx == mesh_ncx - 1:
+                    vol_eff[-1, :, :] = 0.0
+                if cy == 0:
+                    vol_eff[:, 0, :] = 0.0
+                if cy == mesh_ncy - 1:
+                    vol_eff[:, -1, :] = 0.0
+                vol_eff[:, :, 0] = 0.0
+                vol_eff[:, :, -1] = 0.0
+
+                verts, norms, regions, indices = run_marching_cubes_vtk(
+                    vol_eff,
+                    v_entry["origin"],
+                    v_entry["spacing"],
+                    iso_level=iso,
+                )
+
+            densities = eval_mesh_vertex_densities_gpu(
+                model=model,
+                verts=verts,
+                norms=norms,
+                spacing=v_entry["spacing"],
+                device=device,
+            )
+            chunk_mesh_cache[(cx, cy)] = {
+                "mode": target_mode,
+                "step": step,
+                "res": res,
+                "iso": iso,
+                "clump": clump,
+                "mask_unobs": mask_unobs,
+                "verts": verts,
+                "norms": norms,
+                "regions": regions,
+                "densities": densities,
+                "indices": indices,
+            }
+            any_updated = True
+            # Publish progressively after each chunk so the viewer fills outward in a spiral
+            mesh_ms = (time.perf_counter() - t_m0) * 1000.0
+            _publish_combined_chunks(iso=iso, res=res, epoch_float=epoch_float, mesh_ms=mesh_ms)
+
+        if not any_updated and force_eval:
+            mesh_ms = (time.perf_counter() - t_m0) * 1000.0
+            _publish_combined_chunks(iso=iso, res=res, epoch_float=epoch_float, mesh_ms=mesh_ms)
 
     def push_render(
         epoch_float: float,
@@ -3370,7 +4865,8 @@ def main() -> None:
                 emin = state.render_elev_min
                 emax = state.render_elev_max
                 ch = state.render_channels
-            render_rays_o, render_rays_d, render_grid_shape = build_render_rays(emin, emax, ch)
+                spos = list(state.render_pos)
+            render_rays_o, render_rays_d, render_grid_shape = build_render_rays(emin, emax, ch, spos)
         with state.lock:
             method = state.render_method
         if not (aux_only_dirty and not append_loss):
@@ -3447,11 +4943,8 @@ def main() -> None:
                     active_lvls = orig_model.set_coarse_to_fine_progress(0.0)
                 else:
                     orig_model.hash_grid.set_active_levels(orig_model.hash_grid.n_levels)
-            cached_vol_info["mode"] = None
-            cached_vol_info["v_smooth"] = None
-            cached_vol_info["v_wide"] = None
-            cached_vol_info["sparse"] = None
-            cached_vol_info["step"] = -1
+            chunk_vol_cache.clear()
+            chunk_mesh_cache.clear()
             push_render(0.0, 0, float("nan"), 0.0, "Untrained", append_loss=False)
 
             restarted = False

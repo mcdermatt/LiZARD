@@ -5,7 +5,7 @@ Exploring LiDAR-Based Neural Hazard Fields
 
 * break up marching cubes into smaller per scene chunks
 
-* anchor view and look direction wrt nodes, make knots be treated as factors, alowwing online correcton of poses in training data
+* anchor view and look direction wrt nodes, make knots be treated as factors, alowwing online correcton of poses in training data (start with per-chunk `HashSCKNetwork` [Option A]; later optimize by sharing/freezing `cdf_mlp` + `ray_drop_head` across chunks after warmup so new chunks only train `HashGrid3D` [Option B])
 
 * incorporate density into total hashmap visualiztion
 
