@@ -352,3 +352,77 @@ Tested adding training-only 3D Gaussian jitter strictly perpendicular to `ray_d`
 
 ## Codebase Integration & Live Viewer Verification
 
+
+All verified speed, VRAM, and PLiNK accuracy improvements have been integrated directly into the LiZARD codebase while keeping full backward compatibility with both the **4 GB GTX 1650 Max-Q laptop** and a **24 GB RTX 3090 desktop** (auto-adapting VRAM/batch size and Ampere-only BF16):
+
+### Code Changes Applied
+1. **`hash_sck_model.py`**
+   - **Instant-NGP `_TruncExp` density activation** (`density_act="exp"`, clamped `[-10, 5]`, max density ~148 m^-1) — sharpened solid-surface 10–90% CDF width from 43.7 cm -> 7.9 cm and solid median error to 1.58 cm.
+   - **Unified Bayes-proper CRPS (`unified_crps=True`)** — evaluates hit + sky rays under one shared denominator so sky rays are never overweighted 7–15×; cleanly preserves porous foliage + open-sky transitions.
+   - **Training-only unbiased hit-refined quadrature (`hit_refine_knots=8`)** — inserts local Riemann knots around observed GT hits during training only (never passed at inference), enabling crisp wall modeling at low training knot count (`K=22+8`).
+   - **PLiNK Eq. 14 K-invariant $\Delta C$-weighted pooling** in `ray_drop_head` — replaces `max(dim=1)` pooling so test-time knot upsampling (`K_eval=128–192`) preserves `DropBCE = 0.150` / `93.3%` accuracy.
+   - **Fast stable 1-layer MLP default** (`mlp_layers=1, hidden_dim=64, L=12, 2^18, max_res=4096`) — 35% faster, 100% stable under `_TruncExp`, and L2-cache friendly on GTX 1650.
+   - **Zero-double-counting `t_cursor` chaining** in `render_submap_cloud_fast_gpu`.
+   - **Skipped `torch.compile` on `curv_loss_fn`** (avoids Inductor recompilation overhead on 2048-pt finite-diff regularizer).
+   - Replaced nonexistent `torch.geomspace` with `torch.logspace`.
+
+2. **`submap_sck.py`**
+   - Fixed `vis_grid.update_batch()` 500k-ray memory spike (`576 MiB` peak OOM in Attempt 2) by chunking into 50k-ray slices.
+   - Propagated all tuned defaults (`density_act="exp"`, `unified_crps=True`, `mlp_layers=1`, `hit_refine_knots=8`, `L=12`, `2^17`).
+
+3. **`train_live.py`**
+   - **Ampere-only BF16 check** (`major >= 8`) — prevents Turing cc 7.5 software BF16 emulation (26–32% slowdown) and uses fast pure FP32 on GTX 1650 while keeping native BF16 on RTX 3090+.
+   - **VRAM-aware auto defaults:** `batch_size=4096` on `<= 8 GB` GPUs (`16384` on `> 8 GB`), auto `s_max` from dataset (`30.0 m` on `data_forest_trail`), auto crisp `UDF 512 / band_radius=0.35` on scenes > 50 m.
+   - **Instant-NGP optimizer & schedule:** `betas=(0.9, 0.99)`, `lr_mlp=5e-3`, `lr_hash=3e-2`, per-step cosine LR decay (100-step warmup -> 5% floor), MLP-only `clip_grad_norm_(mlp_params, 5.0)`, `render_knots=128`, `non_return_threshold=0.5`.
+   - **Sequential low-VRAM `--submap` training** on `<= 8 GB` GPUs (trains one chunk at a time on GPU and swaps finished chunks to CPU, completely fixing Attempt 2's CUDA OOM).
+
+4. **Evaluation & Analysis Scripts Added**
+   - `eval_plink.py`: Exact PLiNK paper Section V evaluator (29 held-out novel poses `pose_idx % 5 == 2`, zero train/test leakage, 3-sample stochastic CDF inversion + deterministic median + CRPS/W1/DropBCE + Bayes-optimal Oracle floor).
+   - `run_experiment.py`: Controlled training + PLiNK grading harness (supports global & low-VRAM sequential submap runs, live validation, JSON metrics, checkpoint saving).
+   - `make_tuning_plots.py`: Generates publication-quality PLiNK progression, held-out BEV reprojection, and learned ray CDF plots.
+
+---
+
+### End-to-End Verification & Visual Artifacts
+
+1. **Attempt 2 OOM Regression Test (`--submap` on 4 GB GTX 1650):**
+   - Command: `python train_live.py --data-dir data_forest_trail --submap --no-browser --exit-on-finish --epochs 1 --port 8766`
+   - Result: **PASSED (ZERO OOM!)** — all 37 chunks trained sequentially at ~165k rays/s in ~2 min.
+
+2. **Full Global Live Viewer Run (`train_live.py` on `data_forest_trail`, 16 Epochs):**
+   - Command: `python train_live.py --data-dir data_forest_trail --compile --epochs 16 --no-browser --port 8765 --render-pos 0.0 0.0 2.0 --save-checkpoint tuning_runs/final_train_live_forest_trail.pt`
+   - Result: **PASSED** — reached **182k rays/s** (Epoch 2) and sustained **125k–149k rays/s** with live 3D viewer + 24-chunk Marching Cubes active; Loss monotonically dropped `1.81 -> 1.1102`; saved `tuning_runs/final_train_live_forest_trail.pt` (`74.79 MB`, `6.30M params`); rendered 9,534 points in **68 ms** (`K_render=128`, range `0–30 m`).
+
+3. **Screenshots & Diagnostic Plots (All Visually Inspected):**
+   - Live 3D WebGL Viewer (Epoch 16 Complete): `tuning_runs/screenshots/viewer_final_epoch16.png`
+   - Live 3D WebGL Viewer (Mid-Training): `tuning_runs/screenshots/viewer_mid_training.png`
+   - 4-Panel PLiNK Speed & Error Progression vs Oracle: `tuning_runs/screenshots/plink_progression.png`
+   - Held-Out Novel Pose #72 BEV Reprojection (GT vs Tuned LiZARD): `tuning_runs/screenshots/bev_reprojection_compare.png`
+   - Learned Probabilistic Return CDFs (Solid Trunk / Porous Multi-Return Foliage / Partial Sky): `tuning_runs/screenshots/sample_ray_cdfs.png`
+
+---
+
+### Recommended CLI Commands
+
+- **Fast Default Training + Live 3D Viewer (Laptop 4 GB GTX 1650 or Desktop 3090 — auto-adapts!):**
+  ```bash
+  python train_live.py --data-dir data_forest_trail --compile --epochs 16
+  ```
+  *(Runs at ~125k–182k rays/s on GTX 1650 with live viewer, ~168k rays/s headless; `C-l1 ~ 17.99 cm`, `F@10 ~ 48.3%`, `F@20 ~ 73.7%`, `< 700 MiB` VRAM.)*
+
+- **Max-Fidelity Training (Best C-l1 = `17.85 cm` / Best Acc = `19.36 cm`, F@10 = `48.8%`):**
+  ```bash
+  python train_live.py --data-dir data_forest_trail --compile --epochs 16 \
+      --hidden-dim 96 --num-levels 16 --log2-hashmap-size 19 \
+      --band-radius 0.40 --num-knots 32 --lambda-curv 0.015 --lambda-hash-l2 0.004
+  ```
+
+- **Low-VRAM Multi-Chunk Submap Mode (No OOM on 4 GB laptop):**
+  ```bash
+  python train_live.py --data-dir data_forest_trail --submap --compile --epochs 12
+  ```
+
+- **Exact PLiNK Benchmark Evaluation (29 Held-Out Novel Poses):**
+  ```bash
+  python run_experiment.py --name my_run --data-dir data_forest_trail --epochs 16 --compile --eval-knots 160
+  ```
