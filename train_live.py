@@ -1588,17 +1588,26 @@ def render_cloud_fast_gpu(
     grid_shape: Tuple[int, int],
     method: str = "sample",
     threshold: float = 0.5,
-    non_return_threshold: float = 0.1,
+    non_return_threshold: float = 0.5,
     batch_size: int = 2048,
     local_prob_delta: float = 0.25,
+    render_knots: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fast GPU novel-view point cloud + surface normal render using pre-cached rays.
 
     Unwraps torch.compile (_orig_mod) so odd render batch sizes never trigger
-    TorchInductor recompilation.
+    TorchInductor recompilation. Supports test-time knot upsampling (render_knots)
+    for UDF-mode HashSCKNetwork without altering model weights.
     """
     eval_model = getattr(model, "_orig_mod", model)
     was_training = eval_model.training
+    orig_knots = getattr(eval_model, "num_knots", None)
+    if (
+        render_knots is not None
+        and orig_knots is not None
+        and getattr(eval_model, "knot_mode", None) == "udf"
+    ):
+        eval_model.num_knots = int(render_knots)
     eval_model.eval()
 
     total_rays = render_rays_o.shape[0]
@@ -1676,6 +1685,8 @@ def render_cloud_fast_gpu(
         all_valid[i:j] = valid
         all_med_valid[i:j] = med_valid
 
+    if orig_knots is not None:
+        eval_model.num_knots = orig_knots
     if was_training:
         eval_model.train()
 
@@ -1714,9 +1725,10 @@ def render_submap_cloud_fast_gpu(
     grid_shape: Tuple[int, int],
     method: str = "sample",
     threshold: float = 0.5,
-    non_return_threshold: float = 0.1,
-    batch_size: int = 16384,
+    non_return_threshold: float = 0.5,
+    batch_size: int = 8192,
     local_prob_delta: float = 0.25,
+    render_knots: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Multi-chunk Beer-Lambert novel-view renderer chaining rays across overlapping/neighboring chunks.
 
@@ -1743,6 +1755,8 @@ def render_submap_cloud_fast_gpu(
         ordered = [min(chunks, key=lambda c: float(torch.linalg.norm(c.center_world - sensor_o).item()))]
 
     transmittance = torch.ones((total_rays,), device=device, dtype=torch.float32)
+    # Track farthest already-integrated range per ray to prevent double-counting overlapping chunks
+    t_cursor = torch.zeros((total_rays,), device=device, dtype=torch.float32)
     u_target = (
         torch.full((total_rays,), float(threshold), device=device, dtype=torch.float32)
         if method == "threshold"
@@ -1785,17 +1799,21 @@ def render_submap_cloud_fast_gpu(
         T_k_w = invert_se3(c.T_world_from_kf)
         ro_k, rd_k = transform_rays(render_rays_o, render_rays_d, T_k_w)
         hits_box, t_enter, t_exit = ray_aabb_intersect(ro_k, rd_k, c.bound)
-        active_mask = need_any & hits_box & ((t_exit - t_enter) >= c.model.s_min)
+        t_start = torch.maximum(t_enter, t_cursor)
+        active_mask = need_any & hits_box & ((t_exit - t_start) >= c.model.s_min)
         if not active_mask.any():
             continue
 
         active_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
         was_training = c.model.training
+        orig_k = c.model.num_knots
+        if render_knots is not None and getattr(c.model, "knot_mode", None) == "udf":
+            c.model.num_knots = int(render_knots)
         c.model.eval()
 
         for b0 in range(0, active_idx.shape[0], batch_size):
             b_idx = active_idx[b0 : b0 + batch_size]
-            te = t_enter[b_idx]
+            te = t_start[b_idx]
             chord = torch.clamp(t_exit[b_idx] - te, min=c.model.s_min, max=c.model.s_max)
             bo = ro_k[b_idx] + te.unsqueeze(-1) * rd_k[b_idx]
             bd = rd_k[b_idx]
@@ -1845,7 +1863,9 @@ def render_submap_cloud_fast_gpu(
 
             # Update remaining transmittance ONLY from clamped, valid in-chunk hazard
             transmittance[b_idx] = T_prev * torch.clamp(1.0 - c_max_loc, min=0.0, max=1.0)
+            t_cursor[b_idx] = torch.maximum(t_cursor[b_idx], te + chord)
 
+        c.model.num_knots = orig_k
         if was_training:
             c.model.train()
 
@@ -2114,7 +2134,7 @@ def _eval_hash_points_gpu(
             # saturating everything above +3 into 0.99+.
             vals[i:j] = torch.sigmoid((raw - 3.5) / 2.5)
         else:
-            vals[i:j] = 1.0 - torch.exp(-F.softplus(raw))
+            vals[i:j] = 1.0 - torch.exp(-orig.density_from_raw(raw))
     return vals
 
 
@@ -3397,29 +3417,41 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
 # ==============================================================================
 
 def make_optimizer_and_scheduler(
-    model: torch.nn.Module, args: argparse.Namespace, device: torch.device
-) -> Tuple[torch.optim.Optimizer, Optional[torch.optim.lr_scheduler.LRScheduler]]:
+    model: torch.nn.Module,
+    args: argparse.Namespace,
+    device: torch.device,
+    total_steps: Optional[int] = None,
+) -> Tuple[torch.optim.Optimizer, Optional[torch.optim.lr_scheduler.LRScheduler], List[torch.nn.Parameter]]:
     fused_ok = device.type == "cuda"
     if args.model == "hash":
         orig = getattr(model, "_orig_mod", model)
+        param_groups = orig.parameter_groups(
+            lr_mlp=args.lr_mlp,
+            lr_hash=args.lr_hash,
+            lr_shift_hash=args.lr_shift_hash,
+        )
+        mlp_params = list(param_groups[-1]["params"])
         optimizer = torch.optim.Adam(
-            orig.parameter_groups(
-                lr_mlp=args.lr_mlp,
-                lr_hash=args.lr_hash,
-                lr_shift_hash=args.lr_shift_hash,
-            ),
+            param_groups,
+            betas=(0.9, 0.99),
             eps=1e-15,
             fused=fused_ok,
         )
-        t_max = max(1, args.epochs)
-        scheduler = torch.optim.lr_scheduler.LambdaLR(
-            optimizer,
-            lr_lambda=lambda ep: 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, ep / t_max))),
-        )
+        t_steps = max(1, int(total_steps) if total_steps is not None else int(args.epochs))
+        warm = min(100, max(0, t_steps // 10)) if total_steps is not None else 0
+
+        def _lr_fn(st: int) -> float:
+            if warm > 0 and st < warm:
+                return float(st + 1) / float(warm)
+            prog = min(1.0, max(0.0, float(st - warm) / max(1.0, float(t_steps - warm))))
+            return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_fn)
     else:
+        mlp_params = list(model.parameters())
         optimizer = torch.optim.Adam(model.parameters(), lr=args.lr_fourier, fused=fused_ok)
         scheduler = None
-    return optimizer, scheduler
+    return optimizer, scheduler, mlp_params
 
 
 def parse_args() -> argparse.Namespace:
@@ -3428,42 +3460,50 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--data-dir", type=str, default="data", help="Directory containing training_scans.npz / scans/ (default: data)")
     parser.add_argument("--model", type=str, choices=["hash", "fourier"], default="hash", help="Model architecture (default: hash)")
-    parser.add_argument("--epochs", type=int, default=30, help="Number of training epochs (default: 30)")
+    parser.add_argument("--epochs", type=int, default=16, help="Number of training epochs (default: 16)")
     parser.add_argument(
         "--vis-every",
         type=float,
         default=0.25,
         help="Epochs between visual updates; supports floats < 1.0 for sub-epoch updates (default: 0.25)",
     )
-    parser.add_argument("--batch-size", type=int, default=None, help="Batch size (default: 16384 for hash, 1024 for fourier)")
-    parser.add_argument("--s-max", type=float, default=None, help="Max ray range in meters (default: from model)")
-    parser.add_argument("--num-knots", type=int, default=None, help="Number of spline knots K per ray (default: from model)")
+    parser.add_argument("--batch-size", type=int, default=None, help="Batch size (default: auto 4096 on <=8GB GPUs, 16384 on >=12GB GPUs; 1024 for fourier)")
+    parser.add_argument("--s-max", type=float, default=None, help="Max ray range in meters (default: auto from dataset max hit range)")
+    parser.add_argument("--num-knots", type=int, default=None, help="Number of spline knots K per ray during training (default: from model)")
+    parser.add_argument("--hit-refine-knots", type=int, default=8, help="(UDF mode) Extra unbiased training-only local quadrature knots around hit_range (default: 8; 0 disables)")
+    parser.add_argument("--render-knots", type=int, default=128, help="(UDF mode) Test-time / live-viewer knot count K_eval for crisp rendering (default: 128)")
     parser.add_argument("--num-rounds", type=int, default=None, help="Self-conditioning rounds R (default: from model)")
     parser.add_argument("--hidden-dim", type=int, default=None, help="MLP hidden dim (default: from model)")
+    parser.add_argument("--cdf-mlp-layers", type=int, default=None, help="(Hash model) Hidden layers in cdf_mlp (default: 1)")
     parser.add_argument("--cdf-mode", type=str, choices=["softmax", "hazard"], default=None, help="CDF parameterization (default: from model)")
+    parser.add_argument("--density-act", type=str, choices=["exp", "softplus"], default=None, help="(Hash hazard mode) Extinction activation: 'exp' (trunc_exp) or 'softplus'")
+    parser.add_argument("--n-levels", type=int, default=None, help="(Hash model) Number of HashGrid3D levels (default: 12)")
+    parser.add_argument("--log2-hashmap-size", type=int, default=None, help="(Hash model) Log2 hash table entries per level (default: 18)")
+    parser.add_argument("--max-resolution", type=int, default=None, help="(Hash model) Finest HashGrid3D resolution (default: 4096)")
     parser.add_argument("--knot-mode", type=str, choices=["shift", "udf"], default=None, help="(Hash model) Knot placement: 'udf' or 'shift' (default: from HashSCKNetwork)")
-    parser.add_argument("--udf-res", type=int, default=None, help="(UDF mode) Coarse 3D UDF grid resolution along longest axis (default: from HashSCKNetwork)")
+    parser.add_argument("--udf-res", type=int, default=None, help="(UDF mode) Coarse 3D UDF grid resolution along longest axis (default: auto 512 on >50m scenes, 128 otherwise)")
     parser.add_argument("--udf-active-frac", type=float, default=None, help="(UDF mode) Fraction of interior knots placed in active bands (default: from HashSCKNetwork)")
-    parser.add_argument("--udf-band-radius", type=float, default=None, help="(UDF mode) Active band half-width in meters (default: 1.05 * voxel_diag)")
+    parser.add_argument("--udf-band-radius", type=float, default=None, help="(UDF mode) Active band half-width in meters (default: auto)")
     parser.add_argument("--udf-online", action="store_true", help="(UDF mode) Build coarse UDF incrementally online during Epoch 0 instead of upfront")
     parser.add_argument("--joint-cdf", action="store_true", help="(Hash model) Condition CDF head on ray_feat instead of pure 3D local readout")
     parser.add_argument("--shared-shift-grid", action="store_true", help="(Hash model) Share the fine scene hash grid with the knot-shift MLP instead of using a separate coarse shift hash grid")
-    parser.add_argument("--lr-mlp", type=float, default=1e-3, help="(Hash model) MLP learning rate (default: 1e-3)")
-    parser.add_argument("--lr-hash", type=float, default=1e-2, help="(Hash model) Scene hash table learning rate (default: 1e-2)")
+    parser.add_argument("--lr-mlp", type=float, default=5e-3, help="(Hash model) MLP learning rate (default: 5e-3)")
+    parser.add_argument("--lr-hash", type=float, default=3e-2, help="(Hash model) Scene hash table learning rate (default: 3e-2)")
     parser.add_argument("--lr-shift-hash", type=float, default=2e-3, help="(Hash model) Shift hash table learning rate (default: 2e-3)")
     parser.add_argument("--lr-fourier", type=float, default=5e-4, help="(Fourier model) Learning rate (default: 5e-4)")
     parser.add_argument("--lambda-raydrop", type=float, default=0.1, help="Ray-drop BCE loss weight (default: 0.1)")
-    parser.add_argument("--lambda-sky-cdf", type=float, default=0.1, help="(Hash model) Sky empty-space carving weight (default: 0.1)")
+    parser.add_argument("--lambda-sky-cdf", type=float, default=0.1, help="(Hash model, legacy non-unified CRPS) Sky empty-space carving weight (default: 0.1)")
+    parser.add_argument("--no-unified-crps", action="store_true", help="(Hash model) Use legacy separate hit/sky CRPS instead of exact unified Bayes-proper CRPS")
     parser.add_argument("--lambda-curv", type=float, default=None, help="(Hash model) 3D curvature (2nd-order Laplacian) smoothness weight (default: from HashSCKNetwork)")
     parser.add_argument("--curv-samples", type=int, default=None, help="(Hash model) 3D points per batch for curvature loss (default: from HashSCKNetwork)")
     parser.add_argument("--no-coarse-to-fine", action="store_true", help="(Hash model) Disable progressive coarse-to-fine hash level masking")
     parser.add_argument("--ctf-start-levels", type=int, default=None, help="(Hash model) Initial active coarse hash levels at Epoch 0 (default: from HashSCKNetwork)")
     parser.add_argument("--ctf-end-frac", type=float, default=None, help="(Hash model) Training fraction at which all hash levels unlock (default: from HashSCKNetwork)")
     parser.add_argument("--lambda-hash-l2", type=float, default=None, help="(Hash model) Fine-level-only L2 decay on hash tables (default: from HashSCKNetwork; 0 to disable)")
-    parser.add_argument("--reg-every", type=int, default=None, help="(Hash model) Regularization cadence for curvature + fine hash L2 (default: from HashSCKNetwork, 1 = every step)")
+    parser.add_argument("--reg-every", type=int, default=None, help="(Hash model) Regularization cadence for curvature + fine hash L2 (default: from HashSCKNetwork)")
     parser.add_argument("--origin-slide", action="store_true", help="Enable vectorized GPU origin-sliding augmentation")
-    parser.add_argument("--compile", action="store_true", help="Enable torch.compile (adds one-time JIT compile at Epoch 1, ~19%% faster after)")
-    parser.add_argument("--amp", action="store_true", default=True, help="Enable BF16 mixed precision for MLP forward/backward on Ampere+ GPUs (default: enabled)")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile (adds one-time JIT compile at Epoch 1, ~28%% faster after)")
+    parser.add_argument("--amp", action="store_true", default=True, help="Enable BF16 mixed precision for MLP forward/backward on Ampere+ GPUs (cc >= 8; pure FP32 on Turing/older)")
     parser.add_argument("--no-amp", action="store_true", help="Disable BF16 mixed precision")
 
     # Viewer & server options
@@ -3478,7 +3518,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--render-elev-max", type=float, default=None, help="Initial max elevation angle in degrees for live render (default: match training sensor)")
     parser.add_argument("--render-method", type=str, choices=["sample", "threshold"], default="sample", help="CDF point extraction mode (default: sample)")
     parser.add_argument("--threshold", type=float, default=0.5, help="CDF threshold when --render-method=threshold (default: 0.5)")
-    parser.add_argument("--non-return-threshold", type=float, default=0.1, help="Prune ray if P(non-return) > threshold (default: 0.1)")
+    parser.add_argument("--non-return-threshold", type=float, default=0.5, help="Prune ray if P(non-return) > threshold (default: 0.5)")
     parser.add_argument("--color-by", type=str, choices=["range", "z", "probability", "local_prob", "density", "normal", "clump"], default="range", help="Initial point color scalar (default: range)")
     parser.add_argument("--point-style", type=str, choices=["points", "spheres", "patches", "mesh", "mesh+patches"], default="patches", help="Initial visual style (default: patches)")
     parser.add_argument("--mesh-iso", type=float, default=0.45, help="Initial Marching Cubes iso-level in (0, 1) (default: 0.45)")
@@ -3486,6 +3526,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh-res", type=int, default=96, help="Initial Marching Cubes grid resolution (default: 96)")
     parser.add_argument("--mesh-chunk-size", type=float, default=16.0, help="XY chunk size in meters for spiral Marching Cubes (0 = single global chunk, default: 16.0)")
     parser.add_argument("--submap", action="store_true", help="Train a separate keyframe-anchored HashSCKNetwork (unique UDF + HashGrid + MLP) per overlapping chunk")
+    parser.add_argument("--submap-low-vram", action="store_true", help="(--submap) Stream chunk rays & train sequentially to keep VRAM < 1 GiB (auto-enabled on <=8GB GPUs)")
     parser.add_argument("--submap-bound", type=float, default=10.0, help="(--submap) Half-extent in meters of each keyframe chunk's local cube [-bound, +bound]^3 (default: 10.0)")
     parser.add_argument("--submap-core", type=float, default=None, help="(--submap) Inner core half-extent for Marching Cubes (default: 0.75 * submap-bound)")
     parser.add_argument("--submap-spawn-dist", type=float, default=10.0, help="(--submap) Min translation (m) between spawned keyframe chunks (default: 10.0)")
@@ -3613,12 +3654,17 @@ def run_submap_live(
     )
 
     # 2. Pre-assign & transform training rays into each chunk's local frame + build local UDFs
+    low_vram_submap = bool(args.submap_low_vram) or (
+        device.type == "cuda" and (torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)) <= 8.5
+    )
     t_assign0 = time.perf_counter()
     chunk_batchers: Dict[int, GPURayBatcher] = {}
+    chunk_cpu_rays: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = {}
     valid_chunks: List[KeyframeChunk] = []
-    slice_sz = 500_000
+    slice_sz = 200_000 if low_vram_submap else 500_000
     n_total_rays = len(rays_o)
     for c in mgr.chunks:
+        c.optimizer = None  # Free pre-created optimizer until needed
         lo_parts, ld_parts, lr_parts, lm_parts = [], [], [], []
         for s0 in range(0, n_total_rays, slice_sz):
             s1 = min(s0 + slice_sz, n_total_rays)
@@ -3642,33 +3688,47 @@ def run_submap_live(
             continue
         # Ensure sparser/perimeter chunks (like the cabin chunk) still get >= 16 gradient steps/epoch
         min_batches_per_chunk = 16
-        b_sz = min(args.batch_size, max(2048, len(co) // min_batches_per_chunk))
+        b_sz = min(args.batch_size, max(1024, len(co) // min_batches_per_chunk))
         b_sz = min(b_sz, len(co))
-        batcher = GPURayBatcher(
-            rays_o=co,
-            rays_d=cd,
-            hit_ranges=cr,
-            hit_masks=cm,
-            batch_size=b_sz,
-            shuffle=True,
-            drop_last=len(co) >= b_sz,
-            device=device,
-        )
-        if c.model.knot_mode == "udf" and c.model.udf_grid is not None:
-            c.model.udf_grid.build_from_rays(
-                batcher.rays_o, batcher.rays_d, batcher.hit_ranges, batcher.hit_masks
+        if low_vram_submap:
+            if c.model.knot_mode == "udf" and c.model.udf_grid is not None:
+                c.model.udf_grid.build_from_rays(
+                    torch.from_numpy(co).to(device),
+                    torch.from_numpy(cd).to(device),
+                    torch.from_numpy(cr).to(device),
+                    torch.from_numpy(cm).to(device),
+                )
+            chunk_cpu_rays[c.chunk_id] = (co, cd, cr, cm, b_sz)
+        else:
+            batcher = GPURayBatcher(
+                rays_o=co,
+                rays_d=cd,
+                hit_ranges=cr,
+                hit_masks=cm,
+                batch_size=b_sz,
+                shuffle=True,
+                drop_last=len(co) >= b_sz,
+                device=device,
             )
-        chunk_batchers[c.chunk_id] = batcher
+            if c.model.knot_mode == "udf" and c.model.udf_grid is not None:
+                c.model.udf_grid.build_from_rays(
+                    batcher.rays_o, batcher.rays_d, batcher.hit_ranges, batcher.hit_masks
+                )
+            chunk_batchers[c.chunk_id] = batcher
         valid_chunks.append(c)
 
     mgr.chunks = valid_chunks
     if not mgr.chunks:
         raise RuntimeError("No submap chunks received overlapping training rays.")
-    steps_per_epoch = sum(max(1, len(chunk_batchers[c.chunk_id])) for c in mgr.chunks)
+    if low_vram_submap:
+        steps_per_epoch = sum(max(1, len(chunk_cpu_rays[c.chunk_id][0]) // max(1, chunk_cpu_rays[c.chunk_id][4])) for c in mgr.chunks)
+    else:
+        steps_per_epoch = sum(max(1, len(chunk_batchers[c.chunk_id])) for c in mgr.chunks)
     vis_every_steps = max(1, int(round(args.vis_every * steps_per_epoch)))
     print(
         f"[Submap] Assigned rays & built {len(mgr.chunks)} local CoarseUDFGrids in "
-        f"{time.perf_counter() - t_assign0:.2f}s | {steps_per_epoch} batches/epoch",
+        f"{time.perf_counter() - t_assign0:.2f}s | {steps_per_epoch} batches/epoch"
+        + (" [Low-VRAM Sequential Mode]" if low_vram_submap else ""),
         flush=True,
     )
 
@@ -3683,9 +3743,10 @@ def run_submap_live(
         samples_per_ray=48,
         device=device,
     )
-    # Populate visibility grid upfront in slices so unobserved masking works immediately
-    for s0 in range(0, n_total_rays, slice_sz):
-        s1 = min(s0 + slice_sz, n_total_rays)
+    # Populate visibility grid upfront in VRAM-safe 50k-ray slices
+    vis_slice_sz = 50_000
+    for s0 in range(0, n_total_rays, vis_slice_sz):
+        s1 = min(s0 + vis_slice_sz, n_total_rays)
         vis_grid.update_batch(
             torch.from_numpy(rays_o[s0:s1]).to(device),
             torch.from_numpy(rays_d[s0:s1]).to(device),
@@ -4069,6 +4130,7 @@ def run_submap_live(
                 threshold=args.threshold,
                 non_return_threshold=args.non_return_threshold,
                 batch_size=args.batch_size,
+                render_knots=args.render_knots,
             )
             render_ms = (time.perf_counter() - t_r0) * 1000.0
             state.publish(
@@ -4120,7 +4182,6 @@ def run_submap_live(
 
     try:
         while not state.stop_event.is_set():
-            optimizers, schedulers = _reset_all_chunks()
             global_step = 0
             last_loss = float("nan")
             last_rps = 0.0
@@ -4131,151 +4192,263 @@ def run_submap_live(
             push_render(0.0, 0, float("nan"), 0.0, "Untrained", append_loss=False)
 
             restarted = False
-            for epoch in range(args.epochs):
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                epoch_t0 = time.perf_counter()
-                window_t0 = epoch_t0
-                window_rays = 0
-                window_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
-                window_batches = 0
-                epoch_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
-                epoch_rays = 0
-                epoch_batches = 0
-
-                iters = {c.chunk_id: iter(chunk_batchers[c.chunk_id]) for c in mgr.chunks}
-                active_ids = [c.chunk_id for c in mgr.chunks]
-                for c in mgr.chunks:
+            if low_vram_submap:
+                # Sequential low-VRAM training: keep ONLY 1 chunk's batcher + optimizer in GPU VRAM at once
+                t_all0 = time.perf_counter()
+                total_rays_done = 0
+                for idx_c, c in enumerate(mgr.chunks):
+                    if state.stop_event.is_set():
+                        break
+                    co, cd, cr, cm, b_sz = chunk_cpu_rays[c.chunk_id]
+                    batcher = GPURayBatcher(
+                        rays_o=co, rays_d=cd, hit_ranges=cr, hit_masks=cm,
+                        batch_size=b_sz, shuffle=True, drop_last=(len(co) >= b_sz), device=device,
+                    )
+                    c_steps_ep = max(1, len(batcher))
+                    c_total_steps = max(1, args.epochs * c_steps_ep)
+                    c_ctf_steps = max(1.0, float(submap_cfg.ctf_end_frac) * c_total_steps)
+                    pgs = c.model.parameter_groups(lr_mlp=args.lr_mlp, lr_hash=args.lr_hash)
+                    c_mlp_params = list(pgs[-1]["params"])
+                    opt = torch.optim.Adam(pgs, betas=(0.9, 0.99), eps=1e-15, fused=(device.type == "cuda"))
+                    sched = torch.optim.lr_scheduler.LambdaLR(
+                        opt,
+                        lr_lambda=lambda st, ts=c_total_steps: 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, st / ts))),
+                    )
+                    if use_ctf:
+                        c.model.set_coarse_to_fine_progress(0.0)
+                    else:
+                        c.model.hash_grid.set_active_levels(c.model.hash_grid.n_levels)
                     c.model.train()
-
-                while active_ids:
-                    next_active: List[int] = []
-                    for cid in active_ids:
-                        if state.reset_event.is_set():
-                            state.reset_event.clear()
-                            state.pause_event.clear()
-                            for c_r in mgr.chunks:
-                                c_r.model.reset_weights()
-                            print("\n[Reset] All chunk weights re-initialized — restarting from Epoch 0.", flush=True)
-                            restarted = True
-                            break
-
-                        while state.pause_event.is_set():
+                    c_step = 0
+                    c_t0 = time.perf_counter()
+                    for epoch in range(args.epochs):
+                        ep_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                        ep_b = 0
+                        for batch in batcher:
                             if state.reset_event.is_set():
+                                state.reset_event.clear()
+                                state.pause_event.clear()
+                                for c_r in mgr.chunks:
+                                    c_r.model.reset_weights()
+                                restarted = True
                                 break
-                            if state.rerender_event.is_set():
-                                state.rerender_event.clear()
-                                push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Paused", append_loss=False)
-                            time.sleep(0.05)
-
-                        if state.reset_event.is_set():
-                            state.reset_event.clear()
-                            state.pause_event.clear()
-                            for c_r in mgr.chunks:
-                                c_r.model.reset_weights()
-                            restarted = True
-                            break
-
-                        try:
-                            batch = next(iters[cid])
-                        except StopIteration:
-                            continue
-                        next_active.append(cid)
-
-                        c = mgr.get_chunk(cid)
-                        opt = optimizers[cid]
-                        ctf_prog = min(1.0, global_step / ctf_steps)
-                        if use_ctf:
-                            c.model.set_coarse_to_fine_progress(ctf_prog)
-
-                        opt.zero_grad(set_to_none=True)
-                        ray_o = batch["ray_o"]
-                        ray_d = batch["ray_d"]
-                        hit_range = batch["hit_range"]
-                        hit_mask = batch["hit_mask"]
-
-                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                            _, _, round_outputs, p_hit = c.model(ray_o, ray_d)
-
-                        loss = compute_hash_sck_loss(
-                            round_outputs=round_outputs,
-                            hit_range=hit_range,
-                            p_hit=p_hit,
-                            hit_mask=hit_mask,
-                            lambda_raydrop=args.lambda_raydrop,
-                            lambda_sky_cdf=args.lambda_sky_cdf,
-                            s_max=c.model.s_max,
-                        )
-                        if (global_step % c.model.reg_every) == 0:
-                            reg_scale = float(c.model.reg_every)
-                            if c.model.lambda_curv > 0.0:
-                                curv_eps = c.model.curv_eps_start + ctf_prog * (
-                                    c.model.curv_eps_end - c.model.curv_eps_start
-                                )
-                                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                                    loss_curv = compute_3d_curvature_loss(
-                                        model=c.model,
-                                        ray_o=ray_o,
-                                        ray_d=ray_d,
-                                        hit_range=hit_range,
-                                        hit_mask=hit_mask,
-                                        num_samples=c.model.curv_samples,
-                                        eps=curv_eps,
-                                        s_max=c.model.s_max,
+                            ctf_prog = min(1.0, c_step / c_ctf_steps)
+                            if use_ctf:
+                                c.model.set_coarse_to_fine_progress(ctf_prog)
+                            opt.zero_grad(set_to_none=True)
+                            ray_o, ray_d, hit_range, hit_mask = batch["ray_o"], batch["ray_d"], batch["hit_range"], batch["hit_mask"]
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                if args.hit_refine_knots > 0 and c.model.knot_mode == "udf":
+                                    _, _, round_outputs, p_hit = c.model(
+                                        ray_o, ray_d, hit_range=hit_range, hit_mask=hit_mask,
+                                        hit_refine_knots=args.hit_refine_knots,
                                     )
-                                loss = loss + (reg_scale * c.model.lambda_curv) * loss_curv
-                            if c.model.lambda_hash_l2 > 0.0:
-                                loss = loss + (reg_scale * c.model.lambda_hash_l2) * c.model.fine_hash_l2_loss()
+                                else:
+                                    _, _, round_outputs, p_hit = c.model(ray_o, ray_d)
+                            loss = compute_hash_sck_loss(
+                                round_outputs=round_outputs, hit_range=hit_range, p_hit=p_hit, hit_mask=hit_mask,
+                                lambda_raydrop=args.lambda_raydrop, lambda_sky_cdf=args.lambda_sky_cdf,
+                                s_max=c.model.s_max, unified_crps=not args.no_unified_crps,
+                            )
+                            if (c_step % c.model.reg_every) == 0:
+                                reg_scale = float(c.model.reg_every)
+                                if c.model.lambda_curv > 0.0:
+                                    curv_eps = c.model.curv_eps_start + ctf_prog * (c.model.curv_eps_end - c.model.curv_eps_start)
+                                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                        loss_curv = compute_3d_curvature_loss(
+                                            model=c.model, ray_o=ray_o, ray_d=ray_d, hit_range=hit_range, hit_mask=hit_mask,
+                                            num_samples=c.model.curv_samples, eps=curv_eps, s_max=c.model.s_max,
+                                        )
+                                    loss = loss + (reg_scale * c.model.lambda_curv) * loss_curv
+                                if c.model.lambda_hash_l2 > 0.0:
+                                    loss = loss + (reg_scale * c.model.lambda_hash_l2) * c.model.fine_hash_l2_loss()
+                            loss.backward()
+                            torch.nn.utils.clip_grad_norm_(c_mlp_params, 5.0)
+                            opt.step()
+                            sched.step()
+                            ep_loss_gpu += loss.detach()
+                            ep_b += 1
+                            c_step += 1
+                            global_step += 1
+                            total_rays_done += ray_o.shape[0]
+                        if restarted:
+                            break
+                        last_loss = (ep_loss_gpu / max(1, ep_b)).item()
+                    c.model.eval()
+                    for p_param in c.model.parameters():
+                        p_param.grad = None
+                    del opt, sched, batcher
+                    if restarted:
+                        break
+                    last_rps = total_rays_done / max(time.perf_counter() - t_all0, 1e-6)
+                    print(
+                        f"[Submap] Chunk [{idx_c + 1:02d}/{len(mgr.chunks):02d}] ({args.epochs} ep, {len(co):,} rays) - "
+                        f"Loss: {last_loss:.5f} | {time.perf_counter() - c_t0:.2f}s",
+                        flush=True,
+                    )
+                    push_render(
+                        args.epochs * (idx_c + 1) / len(mgr.chunks),
+                        global_step,
+                        last_loss,
+                        last_rps,
+                        "Training",
+                    )
+                if restarted:
+                    continue
+            else:
+                optimizers, schedulers = _reset_all_chunks()
+                for epoch in range(args.epochs):
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    epoch_t0 = time.perf_counter()
+                    window_t0 = epoch_t0
+                    window_rays = 0
+                    window_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                    window_batches = 0
+                    epoch_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                    epoch_rays = 0
+                    epoch_batches = 0
 
-                        loss.backward()
-                        opt.step()
+                    iters = {c.chunk_id: iter(chunk_batchers[c.chunk_id]) for c in mgr.chunks}
+                    active_ids = [c.chunk_id for c in mgr.chunks]
+                    for c in mgr.chunks:
+                        c.model.train()
 
-                        loss_det = loss.detach()
-                        epoch_loss_gpu += loss_det
-                        window_loss_gpu += loss_det
-                        window_batches += 1
-                        epoch_batches += 1
-                        window_rays += ray_o.shape[0]
-                        epoch_rays += ray_o.shape[0]
-                        global_step += 1
+                    while active_ids:
+                        next_active: List[int] = []
+                        for cid in active_ids:
+                            if state.reset_event.is_set():
+                                state.reset_event.clear()
+                                state.pause_event.clear()
+                                for c_r in mgr.chunks:
+                                    c_r.model.reset_weights()
+                                print("\n[Reset] All chunk weights re-initialized — restarting from Epoch 0.", flush=True)
+                                restarted = True
+                                break
 
-                        if global_step % vis_every_steps == 0 or state.rerender_event.is_set():
-                            state.rerender_event.clear()
-                            if device.type == "cuda":
-                                torch.cuda.synchronize()
-                            now = time.perf_counter()
-                            last_rps = window_rays / max(now - window_t0, 1e-6)
-                            last_loss = (window_loss_gpu / max(1, window_batches)).item()
-                            push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Training")
-                            if device.type == "cuda":
-                                torch.cuda.synchronize()
-                            window_t0 = time.perf_counter()
-                            window_rays = 0
-                            window_loss_gpu.zero_()
-                            window_batches = 0
+                            while state.pause_event.is_set():
+                                if state.reset_event.is_set():
+                                    break
+                                if state.rerender_event.is_set():
+                                    state.rerender_event.clear()
+                                    push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Paused", append_loss=False)
+                                time.sleep(0.05)
+
+                            if state.reset_event.is_set():
+                                state.reset_event.clear()
+                                state.pause_event.clear()
+                                for c_r in mgr.chunks:
+                                    c_r.model.reset_weights()
+                                restarted = True
+                                break
+
+                            try:
+                                batch = next(iters[cid])
+                            except StopIteration:
+                                continue
+                            next_active.append(cid)
+
+                            c = mgr.get_chunk(cid)
+                            opt = optimizers[cid]
+                            ctf_prog = min(1.0, global_step / ctf_steps)
+                            if use_ctf:
+                                c.model.set_coarse_to_fine_progress(ctf_prog)
+
+                            opt.zero_grad(set_to_none=True)
+                            ray_o = batch["ray_o"]
+                            ray_d = batch["ray_d"]
+                            hit_range = batch["hit_range"]
+                            hit_mask = batch["hit_mask"]
+
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                if args.hit_refine_knots > 0 and c.model.knot_mode == "udf":
+                                    _, _, round_outputs, p_hit = c.model(
+                                        ray_o, ray_d, hit_range=hit_range, hit_mask=hit_mask,
+                                        hit_refine_knots=args.hit_refine_knots,
+                                    )
+                                else:
+                                    _, _, round_outputs, p_hit = c.model(ray_o, ray_d)
+
+                            loss = compute_hash_sck_loss(
+                                round_outputs=round_outputs,
+                                hit_range=hit_range,
+                                p_hit=p_hit,
+                                hit_mask=hit_mask,
+                                lambda_raydrop=args.lambda_raydrop,
+                                lambda_sky_cdf=args.lambda_sky_cdf,
+                                s_max=c.model.s_max,
+                                unified_crps=not args.no_unified_crps,
+                            )
+                            if (global_step % c.model.reg_every) == 0:
+                                reg_scale = float(c.model.reg_every)
+                                if c.model.lambda_curv > 0.0:
+                                    curv_eps = c.model.curv_eps_start + ctf_prog * (
+                                        c.model.curv_eps_end - c.model.curv_eps_start
+                                    )
+                                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                        loss_curv = compute_3d_curvature_loss(
+                                            model=c.model,
+                                            ray_o=ray_o,
+                                            ray_d=ray_d,
+                                            hit_range=hit_range,
+                                            hit_mask=hit_mask,
+                                            num_samples=c.model.curv_samples,
+                                            eps=curv_eps,
+                                            s_max=c.model.s_max,
+                                        )
+                                    loss = loss + (reg_scale * c.model.lambda_curv) * loss_curv
+                                if c.model.lambda_hash_l2 > 0.0:
+                                    loss = loss + (reg_scale * c.model.lambda_hash_l2) * c.model.fine_hash_l2_loss()
+
+                            loss.backward()
+                            opt.step()
+
+                            loss_det = loss.detach()
+                            epoch_loss_gpu += loss_det
+                            window_loss_gpu += loss_det
+                            window_batches += 1
+                            epoch_batches += 1
+                            window_rays += ray_o.shape[0]
+                            epoch_rays += ray_o.shape[0]
+                            global_step += 1
+
+                            if global_step % vis_every_steps == 0 or state.rerender_event.is_set():
+                                state.rerender_event.clear()
+                                if device.type == "cuda":
+                                    torch.cuda.synchronize()
+                                now = time.perf_counter()
+                                last_rps = window_rays / max(now - window_t0, 1e-6)
+                                last_loss = (window_loss_gpu / max(1, window_batches)).item()
+                                push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Training")
+                                if device.type == "cuda":
+                                    torch.cuda.synchronize()
+                                window_t0 = time.perf_counter()
+                                window_rays = 0
+                                window_loss_gpu.zero_()
+                                window_batches = 0
+
+                        if restarted:
+                            break
+                        active_ids = next_active
 
                     if restarted:
                         break
-                    active_ids = next_active
 
-                if restarted:
-                    break
+                    for sched in schedulers.values():
+                        sched.step()
 
-                for sched in schedulers.values():
-                    sched.step()
-
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                ep_time = time.perf_counter() - epoch_t0
-                ep_loss = (epoch_loss_gpu / max(1, epoch_batches)).item()
-                ep_rps = epoch_rays / max(ep_time, 1e-6)
-                last_loss = ep_loss
-                last_rps = ep_rps
-                print(
-                    f"[Submap] Epoch [{epoch + 1:02d}/{args.epochs:02d}] - "
-                    f"Loss: {ep_loss:.6f} | {ep_time:.2f}s ({ep_rps:,.0f} rays/s) | {len(mgr.chunks)} chunks",
-                    flush=True,
-                )
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    ep_time = time.perf_counter() - epoch_t0
+                    ep_loss = (epoch_loss_gpu / max(1, epoch_batches)).item()
+                    ep_rps = epoch_rays / max(ep_time, 1e-6)
+                    last_loss = ep_loss
+                    last_rps = ep_rps
+                    print(
+                        f"[Submap] Epoch [{epoch + 1:02d}/{args.epochs:02d}] - "
+                        f"Loss: {ep_loss:.6f} | {ep_time:.2f}s ({ep_rps:,.0f} rays/s) | {len(mgr.chunks)} chunks",
+                        flush=True,
+                    )
 
             if restarted:
                 continue
@@ -4326,17 +4499,34 @@ def main() -> None:
     if args.vis_every <= 0.0:
         raise ValueError("--vis-every must be strictly positive (e.g. 0.25 or 1.0).")
 
-    if args.batch_size is None:
-        args.batch_size = 16384 if args.model == "hash" else 1024
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
-    amp_enabled = bool(args.amp and not args.no_amp and device.type == "cuda" and torch.cuda.is_bf16_supported())
+        gpu_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        gpu_cc_major = torch.cuda.get_device_capability(0)[0]
+    else:
+        gpu_vram_gb = 0.0
+        gpu_cc_major = 0
+
+    if args.batch_size is None:
+        if args.model == "hash":
+            args.batch_size = 4096 if (device.type == "cuda" and gpu_vram_gb <= 8.5) else 16384
+        else:
+            args.batch_size = 1024
+
+    # Only enable BF16 AMP on Ampere+ GPUs (cc >= 8) with native BF16 Tensor Cores;
+    # Turing/Volta (e.g. GTX 1650 cc 7.5) emulate BF16 in software (~26% slower than FP32).
+    amp_enabled = bool(
+        args.amp
+        and not args.no_amp
+        and device.type == "cuda"
+        and gpu_cc_major >= 8
+        and torch.cuda.is_bf16_supported()
+    )
     print(
         f"Device: {device}"
-        + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else "")
-        + (" [BF16 AMP]" if amp_enabled else ""),
+        + (f" ({torch.cuda.get_device_name(0)}, {gpu_vram_gb:.1f} GiB)" if device.type == "cuda" else "")
+        + (" [BF16 AMP]" if amp_enabled else " [FP32]"),
         flush=True,
     )
 
@@ -4384,11 +4574,12 @@ def main() -> None:
 
     # 2. Compute tight scene AABB and build model (defaults to HashSCKNetwork)
     model_cls = HashSCKNetwork if args.model == "hash" else DeeperSCKNetwork
-    eff_s_max = (
-        float(args.s_max)
-        if args.s_max is not None
-        else float(inspect.signature(model_cls.__init__).parameters["s_max"].default)
-    )
+    if args.s_max is not None:
+        eff_s_max = float(args.s_max)
+    else:
+        valid_r = hit_ranges[hit_masks > 0.5]
+        data_max_r = float(valid_r.max()) if len(valid_r) > 0 else 15.0
+        eff_s_max = float(min(float(train_sensor.max_range), max(15.0, math.ceil(data_max_r))))
     mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, eff_s_max)
     if args.model == "hash":
         bbox_bound = max(
@@ -4396,21 +4587,30 @@ def main() -> None:
             max(abs(v) for v in mesh_bbox_max),
         )
         scene_bound = max(eff_s_max, float(bbox_bound))
+        max_span = max(mesh_bbox_max[i] - mesh_bbox_min[i] for i in range(3))
+        auto_udf_res = args.udf_res if args.udf_res is not None else (512 if max_span > 50.0 else 128)
+        auto_udf_br = args.udf_band_radius if args.udf_band_radius is not None else (0.35 if max_span > 50.0 else None)
         hash_kwargs: Dict[str, Any] = {
+            "s_max": eff_s_max,
             "scene_bound": scene_bound,
             "udf_bbox_min": mesh_bbox_min,
             "udf_bbox_max": mesh_bbox_max,
+            "udf_grid_res": auto_udf_res,
         }
+        if auto_udf_br is not None:
+            hash_kwargs["udf_band_radius"] = auto_udf_br
         optional_hash_args = {
             "num_knots": args.num_knots,
-            "s_max": args.s_max,
             "hidden_dim": args.hidden_dim,
+            "cdf_mlp_layers": args.cdf_mlp_layers,
             "num_rounds": args.num_rounds,
             "cdf_mode": args.cdf_mode,
+            "density_act": args.density_act,
+            "n_levels": args.n_levels,
+            "log2_hashmap_size": args.log2_hashmap_size,
+            "max_resolution": args.max_resolution,
             "knot_mode": args.knot_mode,
-            "udf_grid_res": args.udf_res,
             "udf_active_frac": args.udf_active_frac,
-            "udf_band_radius": args.udf_band_radius,
             "ctf_start_levels": args.ctf_start_levels,
             "ctf_end_frac": args.ctf_end_frac,
             "lambda_curv": args.lambda_curv,
@@ -4463,7 +4663,7 @@ def main() -> None:
         print("Wrapping model & loss with torch.compile() (first step incurs one-time JIT compile)...", flush=True)
         model = torch.compile(model)
         hash_loss_fn = torch.compile(compute_hash_sck_loss)
-        curv_loss_fn = torch.compile(compute_3d_curvature_loss)
+        curv_loss_fn = compute_3d_curvature_loss
         sck_loss_fn = torch.compile(compute_sck_loss)
     else:
         hash_loss_fn = compute_hash_sck_loss
@@ -4882,6 +5082,7 @@ def main() -> None:
                 threshold=args.threshold,
                 non_return_threshold=args.non_return_threshold,
                 batch_size=args.batch_size,
+                render_knots=args.render_knots,
             )
             render_ms = (time.perf_counter() - t_r0) * 1000.0
             state.publish(
@@ -4926,7 +5127,9 @@ def main() -> None:
 
     try:
         while not state.stop_event.is_set():
-            optimizer, scheduler = make_optimizer_and_scheduler(model, args, device)
+            optimizer, scheduler, mlp_params = make_optimizer_and_scheduler(
+                model, args, device, total_steps=total_train_steps
+            )
             global_step = 0
             ctf_done = False
             last_loss = float("nan")
@@ -5019,7 +5222,14 @@ def main() -> None:
                         )
 
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                        _, _, round_outputs, p_hit = model(ray_o, ray_d)
+                        if args.model == "hash" and orig_model.knot_mode == "udf" and args.hit_refine_knots > 0:
+                            _, _, round_outputs, p_hit = model(
+                                ray_o, ray_d,
+                                hit_range=hit_range, hit_mask=hit_mask,
+                                hit_refine_knots=args.hit_refine_knots,
+                            )
+                        else:
+                            _, _, round_outputs, p_hit = model(ray_o, ray_d)
 
                     if args.model == "hash":
                         loss = hash_loss_fn(
@@ -5030,6 +5240,7 @@ def main() -> None:
                             lambda_raydrop=args.lambda_raydrop,
                             lambda_sky_cdf=args.lambda_sky_cdf,
                             s_max=args.s_max,
+                            unified_crps=not args.no_unified_crps,
                         )
                         if (global_step % orig_model.reg_every) == 0:
                             reg_scale = float(orig_model.reg_every)
@@ -5063,7 +5274,11 @@ def main() -> None:
                         )
 
                     loss.backward()
+                    if args.model == "hash" and mlp_params:
+                        torch.nn.utils.clip_grad_norm_(mlp_params, 5.0)
                     optimizer.step()
+                    if scheduler is not None:
+                        scheduler.step()
 
                     loss_det = loss.detach()
                     epoch_loss_gpu += loss_det
@@ -5090,9 +5305,6 @@ def main() -> None:
 
                 if restarted:
                     break
-
-                if scheduler is not None:
-                    scheduler.step()
 
                 if device.type == "cuda":
                     torch.cuda.synchronize()

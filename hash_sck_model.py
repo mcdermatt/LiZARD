@@ -365,6 +365,8 @@ class HashGrid3D(nn.Module):
         max_resolution: int = 512,
         bound: float = 15.0,
         backend: str = "auto",
+        bbox_min: Optional[Tuple[float, float, float]] = None,
+        bbox_max: Optional[Tuple[float, float, float]] = None,
     ):
         super().__init__()
         self.n_levels = n_levels
@@ -375,6 +377,16 @@ class HashGrid3D(nn.Module):
         self.max_resolution = max_resolution
         self.bound = float(bound)
         self.out_dim = n_levels * n_features
+        self.anisotropic = (bbox_min is not None) and (bbox_max is not None)
+        if self.anisotropic:
+            lo = [float(v) for v in bbox_min]
+            hi = [float(v) for v in bbox_max]
+            span = [max(hi[i] - lo[i], 1e-3) for i in range(3)]
+            self.register_buffer("_norm_min", torch.tensor(lo, dtype=torch.float32))
+            self.register_buffer("_norm_inv_span", torch.tensor([1.0 / s for s in span], dtype=torch.float32))
+        else:
+            self.register_buffer("_norm_min", torch.tensor([-self.bound] * 3, dtype=torch.float32))
+            self.register_buffer("_norm_inv_span", torch.tensor([1.0 / (2.0 * self.bound)] * 3, dtype=torch.float32))
 
         # Geometric progression of level resolutions
         if n_levels > 1:
@@ -485,7 +497,7 @@ class HashGrid3D(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Encodes world-space 3D coordinates x of shape (..., 3) -> (..., out_dim)."""
         orig_shape = x.shape[:-1]
-        x_norm = ((x.reshape(-1, 3) + self.bound) / (2.0 * self.bound)).clamp(0.0, 1.0 - 1e-6)
+        x_norm = ((x.reshape(-1, 3) - self._norm_min) * self._norm_inv_span).clamp(0.0, 1.0 - 1e-6)
 
         if self.backend == "tcnn" and x_norm.is_cuda:
             out = self.tcnn_enc(x_norm).float() * self.level_mask
@@ -1186,6 +1198,22 @@ class CoarseUDFGrid(nn.Module):
 # 2. Hash-Grid Self-Conditioned Knot Network (HashSCKNetwork)
 # ==============================================================================
 
+class _TruncExp(torch.autograd.Function):
+    """Instant-NGP truncated exponential: exp(x) with clamped range & gradient stability."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        x_f = x.float()
+        x_clamped = x_f.clamp(-10.0, 5.0)
+        ctx.save_for_backward(x_clamped)
+        return torch.exp(x_clamped)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
+        (x_clamped,) = ctx.saved_tensors
+        return grad_output.float() * torch.exp(x_clamped)
+
+
 class HashSCKNetwork(nn.Module):
     """Instant-NGP Hash-Grid Self-Conditioned Knot Network for LiDAR Return CDFs.
 
@@ -1246,29 +1274,33 @@ class HashSCKNetwork(nn.Module):
 
     def __init__(
         self,
-        num_knots: int = 48, #16,                  # [Fidelity, Speed] Spline knots K/ray. More = finer depth/multi-surface resolution; scales hash lookups (2K-1/round) & MLP compute O(K).
+        num_knots: int = 24,                  # [Fidelity, Speed] Spline knots K/ray during training (paired with hit_refine_knots & K_eval upsampling at render time).
         s_min: float = 0.1,                   # [Fidelity] Near pinned ray bound (m). Keep tight to closest valid return to avoid wasting knot spacing.
         s_max: float = 15.0,                  # [Fidelity] Far pinned ray bound (m) & default scene_bound. Tightening to max hit range boosts knot density for free.
         hidden_dim: int = 64,                 # [Fidelity, Speed] Width H of shift/CDF/ray-drop MLPs. Helps resolve hash collisions; scales MLP compute ~O(H^2 * K * R) (main MLP bottleneck).
         num_hidden_blocks: int = 1,           # [Fidelity, Speed] Residual blocks in knot-shift MLP only (not cdf_mlp). More = smarter knot placement; 0 is fastest.
         num_rounds: int = 3,                  # [Fidelity, Speed] Self-conditioning passes R. More = tighter surface bracketing, but scales total forward/backward/loss time ~O(R).
         max_displacement: float = 1.0,        # [Fidelity] Per-round knot shift cap (m), paired with 0.45*gap. Rarely active at K=32, s_max=8 unless K is small or s_max is large.
-        cdf_mode: str = "hazard", #"softmax",            # [Fidelity] 'softmax' (width-aware + escape bin, smoother grads) vs 'hazard' (Beer-Lambert quadrature, stricter volumetric additivity).
+        cdf_mode: str = "hazard",             # [Fidelity] 'hazard' (Beer-Lambert quadrature, stricter volumetric additivity) vs 'softmax'.
+        density_act: str = "exp",             # [Fidelity] Hazard extinction activation: 'exp' (Instant-NGP trunc_exp, spans 5 orders of mag for razor-sharp walls + foliage) or 'softplus' (legacy linear).
+        cdf_mlp_layers: int = 1,              # [Speed, Fidelity] Hidden layers in cdf_mlp (1 = Instant-NGP fast & stable density head, 2 = deeper).
         local_cdf: bool = True,               # [Fidelity, Speed] True = 3D hash(x_mid) only -> best cross-ray consistency & novel views; False = adds ray_feat (+H inputs, slightly slower).
         use_viewdir: bool = False,            # [Fidelity] Appends unit ray_d (+3 dims) to cdf_mlp. Enable only for anisotropic/view-dependent returns; False preserves isotropic 3D consistency.
-        n_levels: int = 16,                   # [Fidelity, Speed, Hashmap] Multi-res grid scales (base -> max). More = smoother multi-scale detail; scales hashmap VRAM & kernel work O(L).
+        n_levels: int = 12,                   # [Fidelity, Speed, Hashmap] Multi-res grid scales (base -> max). 12 levels is L2-cache-friendly & 25% faster than 16.
         n_features: int = 2,                  # [Fidelity, Speed, Hashmap] Channels/entry; scales hashmap VRAM O(F). Note: fused Triton kernel requires n_features=2 (else falls back to slow PyTorch without tcnn).
-        log2_hashmap_size: int = 18, #18,          # [Fidelity, Hashmap] Entries/level T=2^P (18 -> 262,144). Top fidelity lever for fewer fine-level collisions at ~O(1) compute; doubles hashmap VRAM per +1 (~4x incl. Adam+grad).
+        log2_hashmap_size: int = 18,          # [Fidelity, Hashmap] Entries/level T=2^P (18 -> 262,144). Top fidelity lever for fewer fine-level collisions at ~O(1) compute; doubles hashmap VRAM per +1 (~4x incl. Adam+grad).
         base_resolution: int = 16,            # [Fidelity] Coarsest grid resolution across [-bound, +bound]. Lower smooths sparse views; higher shifts levels toward finer detail.
-        max_resolution: int = 2048, #2048,            # [Fidelity] Finest grid resolution across 2*bound (voxel = 2*bound/max_res). Raise (1024-2048) with larger log2_hashmap_size for sharper thin edges.
+        max_resolution: int = 4096,           # [Fidelity] Finest grid resolution across 2*bound (voxel = 2*bound/max_res). 4096 gives ~2.9cm cubic voxels on 120m outdoor trails.
         scene_bound: Optional[float] = None,  # [Fidelity] Half-extent of cubic 3D hash grid [-bound, +bound]^3 (default s_max). Free fidelity boost when tightened to actual scene AABB.
+        hash_bbox_min: Optional[Tuple[float, float, float]] = None,  # [Fidelity] Optional anisotropic AABB min for HashGrid3D.
+        hash_bbox_max: Optional[Tuple[float, float, float]] = None,  # [Fidelity] Optional anisotropic AABB max for HashGrid3D.
         hash_backend: str = "auto",           # [Speed, Hashmap] 'tcnn' (fastest + dense coarse levels, if installed) > 'triton' (fast fused CUDA, n_features=2) >> 'pytorch' (slow fallback).
         # --- Knot Placement Mode ('shift' = learned SCK flow, 'udf' = Coarse 3D UDF multi-band walker) ---
         knot_mode: str = "udf",             # [Speed, Fidelity] 'shift' = learned self-conditioned knot flow (R rounds); 'udf' = non-neural coarse 3D UDF sphere-tracer (R=1, no shift MLP/grid, ~5-10x faster).
         udf_grid_res: int = 128,              # [Fidelity, Speed] Coarse UDF resolution along longest AABB axis (knot_mode='udf').
         udf_band_radius: Optional[float] = None,  # [Fidelity] Active band half-width around hit voxels in meters (None = 1.05 * voxel_diag).
-        udf_active_frac: float = 0.75,        # [Fidelity] Fraction of interior knots placed inside active surface/volume bands (remainder in free space).
-        udf_max_bands: int = 6,               # [Fidelity] Max distinct active bands tracked per ray (multi-surface glass/foliage/walls).
+        udf_active_frac: float = 0.90,        # [Fidelity] Fraction of interior knots placed inside active surface/volume bands (remainder in free space).
+        udf_max_bands: int = 8,               # [Fidelity] Max distinct active bands tracked per ray (multi-surface glass/foliage/walls).
         udf_min_hits: int = 1,                # [Fidelity] Min LiDAR hits per coarse voxel to mark occupied.
         udf_bbox_min: Optional[Tuple[float, float, float]] = None,  # [Fidelity] Optional tight AABB min for coarse UDF (default [-bound]^3).
         udf_bbox_max: Optional[Tuple[float, float, float]] = None,  # [Fidelity] Optional tight AABB max for coarse UDF (default [+bound]^3).
@@ -1281,13 +1313,14 @@ class HashSCKNetwork(nn.Module):
         # --- 3D Smoothness & Regularization ---
         coarse_to_fine: bool = True,          # [Fidelity] Progressive coarse-to-fine hash masking: locks in smooth coarse walls/ground before fine levels unlock (~0% cost).
         ctf_start_levels: int = 4,            # [Fidelity] Number of coarsest collision-free hash levels active at Epoch 0 when coarse_to_fine=True.
-        ctf_end_frac: float = 0.6,            # [Fidelity] Training fraction at which all hash levels finish unlocking (0.6 = full fine resolution for final 40% of training).
-        lambda_curv: float = 0.45,            # [Fidelity, Speed] RMS 3D curvature (2nd-order Laplacian) smoothness weight; flattens bumpy ripples while preserving sharp planar walls (~5% cost; 0 disables).
-        curv_samples: int = 8192,             # [Fidelity, Speed] Random 3D points/batch for curvature loss (75% near hit surfaces, 25% along free-space ray interiors).
+        ctf_end_frac: float = 0.15,           # [Fidelity] Training fraction at which all hash levels finish unlocking (0.15 = rapid coarse lock-in, full fine resolution for final 85%).
+        lambda_curv: float = 0.008,           # [Fidelity, Speed] RMS 3D curvature (2nd-order Laplacian) smoothness weight; flattens bumpy ripples without over-smoothing sharp surfaces.
+        curv_samples: int = 2048,             # [Fidelity, Speed] Random 3D points/batch for curvature loss (75% near hit surfaces, 25% along free-space ray interiors).
         curv_eps_start: float = 0.12,         # [Fidelity] Initial finite-difference step size (m) for 3D curvature at Epoch 0 (smooths broad waves).
         curv_eps_end: float = 0.03,           # [Fidelity] Final finite-difference step size (m) for 3D curvature once fine levels unlock (smooths cm-scale ripples).
-        lambda_hash_l2: float = 5e-3,         # [Fidelity] Fine-level-only L2 decay on hash tables (0 on coarse levels, linearly ramped to 1 on finest level). Scaled for 16x2^18 table; kills collision speckles without softening thin branches.
-        reg_every: int = 1,                   # [Speed] Regularization cadence for 3D curvature + fine hash L2 (1 = every step; >1 weakens regularization under Adam).
+        lambda_hash_l2: float = 2e-3,         # [Fidelity] Fine-level-only L2 decay on hash tables (0 on coarse levels, linearly ramped to 1 on finest level).
+        reg_every: int = 8,                   # [Speed] Regularization cadence for 3D curvature + fine hash L2 (8 = <1% overhead with scaled weight).
+        perp_jitter: float = 0.0,             # [Fidelity] Training-only 3D Gaussian jitter (m) strictly orthogonal to ray_d (default 0.0 = off).
     ):
         super().__init__()
         if knot_mode not in ("shift", "udf"):
@@ -1299,6 +1332,7 @@ class HashSCKNetwork(nn.Module):
         self.num_rounds = 1 if knot_mode == "udf" else num_rounds
         self.max_displacement = float(max_displacement)
         self.cdf_mode = cdf_mode
+        self.density_act = density_act
         self.local_cdf = True if knot_mode == "udf" else local_cdf
         self.use_viewdir = use_viewdir
         self.udf_active_frac = float(udf_active_frac)
@@ -1312,6 +1346,7 @@ class HashSCKNetwork(nn.Module):
         self.curv_eps_end = float(curv_eps_end)
         self.lambda_hash_l2 = float(lambda_hash_l2)
         self.reg_every = max(1, int(reg_every))
+        self.perp_jitter = float(perp_jitter)
         bound = float(scene_bound) if scene_bound is not None else float(s_max)
 
         # Per-level weights for fine-only L2 decay: 0 on coarse levels (< ctf_start_levels),
@@ -1330,6 +1365,8 @@ class HashSCKNetwork(nn.Module):
             max_resolution=max_resolution,
             bound=bound,
             backend=hash_backend,
+            bbox_min=hash_bbox_min,
+            bbox_max=hash_bbox_max,
         )
         hash_dim = self.hash_grid.out_dim
 
@@ -1399,12 +1436,10 @@ class HashSCKNetwork(nn.Module):
         if not self.local_cdf:
             cdf_in_dim += hidden_dim
 
-        self.cdf_mlp = nn.Sequential(
-            nn.Linear(cdf_in_dim, hidden_dim),
-            nn.ReLU(inplace=True),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(inplace=True),
-        )
+        cdf_layers: List[nn.Module] = [nn.Linear(cdf_in_dim, hidden_dim), nn.ReLU(inplace=True)]
+        for _ in range(max(0, int(cdf_mlp_layers) - 1)):
+            cdf_layers.extend([nn.Linear(hidden_dim, hidden_dim), nn.ReLU(inplace=True)])
+        self.cdf_mlp = nn.Sequential(*cdf_layers)
         self.cdf_out = nn.Linear(hidden_dim, 1)
 
         # 5. 3D-Grounded Ray-Drop Head: pools refined 3D midpoint features + c_max (+ ray_feat in shift mode)
@@ -1459,9 +1494,17 @@ class HashSCKNetwork(nn.Module):
                 self.shift_head.bias.fill_(0.0)
             if self.cdf_mode == "softmax":
                 self.cdf_out.bias.fill_(0.0)
+            elif self.density_act == "exp":
+                self.cdf_out.bias.fill_(-3.5)  # exp(-3.5) ~= 0.03 m^-1 clear-air prior
             else:
                 self.cdf_out.bias.fill_(-4.0)
             self.ray_drop_head[-1].bias.fill_(2.0)  # ~88% initial hit prior
+
+    def density_from_raw(self, raw: torch.Tensor) -> torch.Tensor:
+        """Converts raw CDF logit to physical extinction density lambda(x) >= 0 [m^-1] in FP32."""
+        if self.density_act == "exp":
+            return _TruncExp.apply(raw)
+        return F.softplus(raw.float())
 
     def reset_weights(self, seed: Optional[int] = None) -> None:
         """Resets all MLP and hash-grid parameters in-place without triggering torch.compile recompilation.
@@ -1564,9 +1607,9 @@ class HashSCKNetwork(nn.Module):
         feat = self.cdf_mlp(torch.cat(parts, dim=-1))
         raw = self.cdf_out(feat).squeeze(-1)
         if self.cdf_mode == "softmax":
-            val = torch.sigmoid((raw - 3.5) / 2.5)
+            val = torch.sigmoid((raw.float() - 3.5) / 2.5)
         else:
-            val = 1.0 - torch.exp(-F.softplus(raw))
+            val = 1.0 - torch.exp(-self.density_from_raw(raw))
         return val.reshape(*orig_shape)
 
     def _eval_stage_b(
@@ -1582,6 +1625,12 @@ class HashSCKNetwork(nn.Module):
         delta_s = torch.clamp(s_knots[:, 1:] - s_knots[:, :-1], min=1e-4)  # (B, K-1)
 
         x_mid = ray_o.unsqueeze(1) + s_mid.unsqueeze(-1) * ray_d.unsqueeze(1)  # (B, K-1, 3)
+        if self.training and self.perp_jitter > 0.0:
+            # Beam-cone orthogonal jitter: strictly perpendicular to ray_d (zero range blur!)
+            eps_j = torch.randn_like(x_mid) * self.perp_jitter
+            rd_u = ray_d.unsqueeze(1)
+            eps_j = eps_j - (eps_j * rd_u).sum(dim=-1, keepdim=True) * rd_u
+            x_mid = x_mid + eps_j
         h_mid = self.hash_grid(x_mid)
 
         cdf_parts = [h_mid, x_mid / self.hash_grid.bound]
@@ -1604,16 +1653,18 @@ class HashSCKNetwork(nn.Module):
                 dim=-1,
             )
         else:
-            # Physical Beer-Lambert quadrature: c = 1 - exp(-cumsum(lambda * delta_s))
-            density = F.softplus(raw_out)
-            cum_hazard = torch.cumsum(density * delta_s, dim=-1)
+            # Physical Beer-Lambert quadrature in FP32: c = 1 - exp(-cumsum(lambda * delta_s))
+            density = self.density_from_raw(raw_out)
+            cum_hazard = torch.cumsum(density * delta_s.float(), dim=-1)
             c_intervals = 1.0 - torch.exp(-cum_hazard)
             c_knots = torch.cat(
-                [torch.zeros((B, 1), device=c_intervals.device, dtype=c_intervals.dtype), c_intervals],
+                [torch.zeros((B, 1), device=c_intervals.device, dtype=torch.float32), c_intervals],
                 dim=-1,
             )
 
-        pooled_3d = cdf_feat.max(dim=1).values  # (B, H)
+        # K-invariant PLiNK Eq. (14) delta-C weighted Stieltjes pooling (invariant to test-time K!)
+        delta_c = (c_knots[:, 1:] - c_knots[:, :-1]).to(cdf_feat.dtype)  # (B, K-1)
+        pooled_3d = torch.sum(delta_c.unsqueeze(-1) * cdf_feat, dim=1)   # (B, H)
         return c_knots, pooled_3d
 
     def forward_single_pass(
@@ -1662,6 +1713,9 @@ class HashSCKNetwork(nn.Module):
         self,
         ray_o: torch.Tensor,
         ray_d: torch.Tensor,
+        hit_range: Optional[torch.Tensor] = None,
+        hit_mask: Optional[torch.Tensor] = None,
+        hit_refine_knots: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
         """Knot placement (UDF-guided or multi-round self-conditioned) + 3D-grounded ray-drop."""
         if self.knot_mode == "udf":
@@ -1675,6 +1729,35 @@ class HashSCKNetwork(nn.Module):
                 active_frac=self.udf_active_frac,
                 jitter=self.training,
             )
+            if self.training and hit_refine_knots > 0 and hit_range is not None:
+                with torch.no_grad():
+                    B = ray_o.shape[0]
+                    device = ray_o.device
+                    # Unbiased local Riemann quadrature refinement around hit_range r*
+                    # (never seen by HashGrid3D/MLP, which only query 3D coordinates x_mid)
+                    base_offs = torch.tensor(
+                        [-0.14, -0.055, -0.018, 0.018, 0.055, 0.14],
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    if hit_refine_knots != 6:
+                        half = hit_refine_knots // 2
+                        pos_offs = torch.logspace(math.log10(0.015), math.log10(0.18), max(1, half), device=device)
+                        base_offs = torch.cat([-pos_offs.flip(0), pos_offs])[:hit_refine_knots]
+                    jitter_scale = 0.75 + 0.5 * torch.rand((B, base_offs.numel()), device=device)
+                    r_col = hit_range.float().view(B, 1)
+                    s_ref_hit = (r_col + base_offs.unsqueeze(0) * jitter_scale).clamp(
+                        self.s_min + 1e-4, self.s_max - 1e-4
+                    )
+                    if hit_mask is not None:
+                        s_ref_sky = self.s_min + 1e-4 + torch.rand(
+                            (B, base_offs.numel()), device=device
+                        ) * (self.s_max - self.s_min - 2e-4)
+                        is_h = (hit_mask.view(B, 1) > 0.5)
+                        s_ref = torch.where(is_h, s_ref_hit, s_ref_sky)
+                    else:
+                        s_ref = s_ref_hit
+                    s_knots = torch.sort(torch.cat([s_knots, s_ref], dim=-1), dim=-1).values
             c_knots, pooled_3d = self._eval_stage_b(ray_o, ray_d, s_knots)
             c_max = c_knots[:, -1:]
             p_hit = torch.sigmoid(self.ray_drop_head(torch.cat([pooled_3d, c_max], dim=-1)))
@@ -1720,13 +1803,13 @@ def compute_hash_sck_loss(
     lambda_raydrop: float = 0.1,
     lambda_sky_cdf: float = 0.1,
     s_max: float = 15.0,
+    unified_crps: bool = True,
 ) -> torch.Tensor:
     """Zero-sync exact grid-free Root-CRPS loss + sky empty-space carving + ray-drop BCE.
 
-    Eliminates all per-batch .item() CPU-GPU synchronization stalls.
-    In addition to supervising hitting rays with exact closed-form Root-CRPS,
-    optionally supervises non-returning (sky) rays toward C(t) = 0 everywhere
-    (lambda_sky_cdf > 0) for direct 3D empty-space carving.
+    When unified_crps=True, combines hitting rays and non-returning (sky/pass-through)
+    rays into a single Bayes-proper continuous CRPS average over all B rays, so every
+    ray receives exact 1:1 proper scoring weight with minimizer C*(s) = p_hit * 1_{s >= r*}.
     """
     num_r = len(round_outputs)
     if weights is None:
@@ -1755,22 +1838,30 @@ def compute_hash_sck_loss(
         _, l2_per_ray = exact_continuous_cdf_loss(
             s_r_f, c_r_f, r, s_max=s_max, compute_l1=False
         )
-        if mask is not None:
-            l2_round = (l2_per_ray * mask).sum() / n_hits
-        else:
-            l2_round = l2_per_ray.mean()
-
-        total_loss = total_loss + w * torch.sqrt(l2_round + eps)
-
-        # Free-space carving on non-returning (sky) rays: C(t) should remain 0 along ray
-        if sky_mask is not None and lambda_sky_cdf > 0.0:
-            # Exact L2 integral of piecewise-linear C(t)^2 over [s_0, s_{K-1}]
+        if unified_crps and mask is not None:
             ds = s_r_f[:, 1:] - s_r_f[:, :-1]
             c_l = c_r_f[:, :-1]
             c_r = c_r_f[:, 1:]
             sky_l2_per_ray = torch.sum((ds / 3.0) * (c_l * c_l + c_l * c_r + c_r * c_r), dim=-1)
-            sky_l2 = (sky_l2_per_ray * sky_mask).sum() / n_sky
-            total_loss = total_loss + w * lambda_sky_cdf * torch.sqrt(sky_l2 + eps)
+            combined_l2 = torch.where(mask > 0.5, l2_per_ray, sky_l2_per_ray)
+            total_loss = total_loss + w * torch.sqrt(combined_l2.mean() + eps)
+        else:
+            if mask is not None:
+                l2_round = (l2_per_ray * mask).sum() / n_hits
+            else:
+                l2_round = l2_per_ray.mean()
+
+            total_loss = total_loss + w * torch.sqrt(l2_round + eps)
+
+            # Free-space carving on non-returning (sky) rays: C(t) should remain 0 along ray
+            if sky_mask is not None and lambda_sky_cdf > 0.0:
+                # Exact L2 integral of piecewise-linear C(t)^2 over [s_0, s_{K-1}]
+                ds = s_r_f[:, 1:] - s_r_f[:, :-1]
+                c_l = c_r_f[:, :-1]
+                c_r = c_r_f[:, 1:]
+                sky_l2_per_ray = torch.sum((ds / 3.0) * (c_l * c_l + c_l * c_r + c_r * c_r), dim=-1)
+                sky_l2 = (sky_l2_per_ray * sky_mask).sum() / n_sky
+                total_loss = total_loss + w * lambda_sky_cdf * torch.sqrt(sky_l2 + eps)
 
     if p_hit is not None and mask is not None and lambda_raydrop > 0.0:
         with torch.amp.autocast(device_type=device.type, enabled=False):
@@ -1904,9 +1995,15 @@ def train_hash_sck_model(
     fused_ok = device.type == "cuda"
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
-    amp_enabled = bool(use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported())
+    amp_enabled = bool(
+        use_amp
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device)[0] >= 8
+        and torch.cuda.is_bf16_supported()
+    )
     optimizer = torch.optim.Adam(
         orig.parameter_groups(lr_mlp=lr_mlp, lr_hash=lr_hash, lr_shift_hash=lr_shift_hash),
+        betas=(0.9, 0.99),
         eps=1e-15,
         fused=fused_ok,
     )

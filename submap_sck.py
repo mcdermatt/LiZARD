@@ -136,41 +136,43 @@ class SubmapConfig:
     s_max: float = 16.0  # covers full 2*bound span across chunk
 
     # HashSCKNetwork architecture (Option A: self-contained per chunk)
-    num_knots: int = 24 #48
+    num_knots: int = 24
     hidden_dim: int = 64
     num_rounds: int = 1
     cdf_mode: str = "hazard"
+    density_act: str = "exp"
+    cdf_mlp_layers: int = 1
     knot_mode: str = "udf"
     local_cdf: bool = True
     use_viewdir: bool = False
 
     # Coarse UDF (~17 cm voxels on a 16m chunk at res=96)
-    udf_grid_res: int = 96 #96
-    udf_active_frac: float = 0.75
+    udf_grid_res: int = 96
+    udf_active_frac: float = 0.90
     udf_band_radius: Optional[float] = None
-    udf_max_bands: int = 6
+    udf_max_bands: int = 8
     udf_min_hits: int = 1
 
     # HashGrid3D (~1.56 cm finest voxel on a 16m chunk at max_res=1024)
-    n_levels: int = 16 #16
+    n_levels: int = 12
     n_features: int = 2
-    log2_hashmap_size: int = 16 #16
-    base_resolution: int = 16 #16
-    max_resolution: int = 1024 #1024
+    log2_hashmap_size: int = 17
+    base_resolution: int = 16
+    max_resolution: int = 2048
     hash_backend: str = "auto"
 
     # Regularization & Coarse-to-fine
     coarse_to_fine: bool = True
     ctf_start_levels: int = 4
-    ctf_end_frac: float = 0.6
-    lambda_curv: float = 0.45
-    curv_samples: int = 4096
-    lambda_hash_l2: float = 5e-3
-    reg_every: int = 1
+    ctf_end_frac: float = 0.15
+    lambda_curv: float = 0.008
+    curv_samples: int = 2048
+    lambda_hash_l2: float = 2e-3
+    reg_every: int = 8
 
     # Optimizer
-    lr_mlp: float = 1e-3
-    lr_hash: float = 1e-2
+    lr_mlp: float = 5e-3
+    lr_hash: float = 3e-2
     weight_decay_mlp: float = 1e-6
 
     # Keyframe spawning & active window
@@ -205,6 +207,8 @@ class KeyframeChunk:
             hidden_dim=config.hidden_dim,
             num_rounds=config.num_rounds,
             cdf_mode=config.cdf_mode,
+            density_act=config.density_act,
+            cdf_mlp_layers=config.cdf_mlp_layers,
             local_cdf=config.local_cdf,
             use_viewdir=config.use_viewdir,
             n_levels=config.n_levels,
