@@ -145,6 +145,7 @@ class SubmapConfig:
     knot_mode: str = "udf"
     local_cdf: bool = True
     use_viewdir: bool = False
+    use_coords_in_cdf: bool = True
 
     # Coarse UDF (~17 cm voxels on a 16m chunk at res=96)
     udf_grid_res: int = 96
@@ -211,6 +212,7 @@ class KeyframeChunk:
             cdf_mlp_layers=config.cdf_mlp_layers,
             local_cdf=config.local_cdf,
             use_viewdir=config.use_viewdir,
+            use_coords_in_cdf=config.use_coords_in_cdf,
             n_levels=config.n_levels,
             n_features=config.n_features,
             log2_hashmap_size=config.log2_hashmap_size,

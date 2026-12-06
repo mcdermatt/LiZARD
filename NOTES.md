@@ -110,3 +110,41 @@ Because `HashSCKNetwork` puts self-conditioned knot placement **in front of** a 
 - **Important Caveats to Address in Paper / Robotics Stack:**
   1. **Calibration (`hazard` vs. `softmax`):** `--cdf-mode hazard` directly yields physical extinction $\lambda(\mathbf{x}) \ge 0\,[\text{m}^{-1}]$ (`softplus`), whereas `softmax` logits are relative to the fixed `0.0` escape bin and shift upward on solid walls (`+5` to `+11`).
   2. **Epistemic Uncertainty (Observed vs. Unobserved):** Direct 3D Marching Cubes immediately exposes unsupervised values in sensor blind cones and occlusion shadows behind pillars. Pairing the hash grid with a lightweight 3D ray-visitation/observation mask separates *known-empty* from *unobserved* space for safe motion planning.
+
+---
+
+### Tuning Note: Best & Fastest Single-Cube (`HashSCKNetwork`) Settings
+
+Benchmarked on `data_forest_trail` (116 m × 39 m × 13 m, 115 train poses / 29 held-out novel poses, GTX 1650 Max-Q 4 GB VRAM; full details in `TUNING_LOG.md`).
+
+#### 1. Speed–Accuracy Champion (Attempt 15A — Current `train_live.py` Defaults)
+```bash
+python train_live.py --data-dir data_forest_trail --compile --show-train-scans
+```
+- **Architecture:** Single global **isotropic cubic** `HashGrid3D` (`n_levels=12`, `log2_hashmap_size=18`, `base_resolution=16`, `max_resolution=4096` ≈ 2.9 cm voxels) + **1-layer MLP** (`hidden_dim=64`, ~6k params) + `cdf_mode="hazard"` with clamped **`trunc_exp` ($\lambda = \exp(\operatorname{clamp}(x, -10, 5)) \le 148.4\,\text{m}^{-1}$)**.
+- **Knot Placement:** `knot_mode="udf"` with `CoarseUDFGrid` (`udf_res=512`, `udf_band_radius=0.32–0.35 m`, `udf_active_frac=0.90`, `udf_max_bands=8`), `num_knots=22–24` + **`hit_refine_knots=8`** (training-only jittered local quadrature around $r^*$), upsampled at test/render time to **`render_knots=128–160`**.
+- **Loss & Regularization:** Exact **unified Bayes-proper CRPS** (joint hit + sky L2 under one $\sqrt{\cdot}$), **PLiNK Eq. 14 $\Delta C$-weighted Stieltjes pooling** in `ray_drop_head` (`non_return_threshold=0.5`), fast coarse-to-fine (`ctf_start_levels=4`, `ctf_end_frac=0.15`), light 3D Laplacian curvature (`lambda_curv=0.008`, `curv_samples=2048`, `reg_every=8`), fine-level-only hash L2 (`lambda_hash_l2=0.002`).
+- **Optimization & Compute:** **Pure FP32 + `torch.compile`** (skipping compile on curvature), `batch_size=4096`, `lr_hash=3e-2`, `lr_mlp=5e-3`, Adam $\beta_2=0.99$, cosine decay, MLP-only `clip_grad_norm_(5.0)`, **16 epochs**.
+- **Measured Performance (GTX 1650):**
+  - **Speed / Memory:** **~168k rays/s** steady (**~16 s/epoch**, peak ~196k rays/s; ~330 s total), **~620 MiB** peak VRAM, **~67 MB** fp32 map (`25.2 MB` hash + `42.0 MB` UDF w/ counts; `~23 MB` if saved in fp16 without `hit_counts`).
+  - **Held-Out PLiNK (29 novel poses, vs. Oracle `15.21 cm` C-l1 / `19.39 cm` Acc):** **`C-l1 = 17.99 cm`** (down from `41.29 cm` baseline), **`Comp = 15.87 cm`**, **`Acc = 20.10 cm`**, **`F@10cm = 48.26%`**, **`F@20cm = 73.68%`**, solid-surface median error **< 2 cm**.
+
+#### 2. Max-Fidelity Single-Cube Variants (Attempts 18B & 21)
+```bash
+# Best C-l1 (Attempt 18B: ~109 MB map, ~74k rays/s, ~820 MiB VRAM)
+python train_live.py --data-dir data_forest_trail --compile \
+  --hidden-dim 96 --n-levels 16 --log2-hashmap-size 19 \
+  --udf-band-radius 0.40 --render-knots 160 --show-train-scans
+```
+- **Attempt 18B (`1L H96, L=16, 2^19`, `br=0.40`):** **`C-l1 = 17.85 cm`**, `Comp = 15.27 cm`, `Acc = 20.43 cm`, `F@10cm = 48.71%`, `F@20cm = 73.72%`.
+- **Attempt 21 (`1L H96, L=14, 2^20`, `br=0.40`, `K_eval=192`):** **`Acc = 19.36 cm`** (matches Bayes-optimal Oracle `19.39 cm`), **`F@10cm = 48.84%`**, **`F@20cm = 73.74%`**, **`W1 = 202.6 cm`** (`~159 MB` fp32 map; val curve peaks at **16 epochs**).
+
+#### 3. Key Takeaways & Caveats
+- **Why this beat everything else:**
+  - **Isotropic cubic > anisotropic AABB:** Faster (L2-cache-hot Z occupancy, peaking >200k rays/s) *and* better generalization (avoids mm-scale Z-slice scanline memorization).
+  - **1-layer MLP + clamped `trunc_exp <= 5.0`:** ~35% faster and 100% stable vs. 2-layer ReLU (which diverged under `trunc_exp`), while fixing `softplus`'s ~44 cm solid-wall smear.
+  - **Pure FP32 on Turing (cc 7.5):** Avoids both slow emulated BF16 (+32% faster) and FP16 `GradScaler` overflow under `trunc_exp`.
+  - **Training-only `hit_refine_knots=8`:** Cuts solid-wall quadrature blur from ~17 cm to < 2 cm with zero test-time leakage.
+- **Limitations to remember:**
+  - **No rigid loop closure:** A single world-frame cube cannot be rigidly deformed on loop closure; keyframe-anchored `--submap` (6 chunks, Attempt 20) adds ~`+3.2 cm` C-l1 (`21.18 cm`, mostly `+6.1 cm` Acc at chunk seams), ~2.5× epoch time, and ~1.8× memory.
+  - **Very sparse scanlines (`>35 cm` gaps):** Tight `udf_band_radius=0.35 m` and weak curvature (`0.008`) are tuned for dense trajectories; under sparse 8-beam scanlines, widening `udf_band_radius` (~0.85 m) with stronger multi-scale curvature (`0.08–0.10`), slower CTF (`0.45–0.50`), and a coarser hash + deeper `2L H128` MLP improves inter-scanline gap interpolation.

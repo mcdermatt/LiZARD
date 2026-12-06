@@ -37,7 +37,12 @@ import torch
 import torch.nn.functional as F
 
 from generate_training_data import load_scene_from_config
-from hash_sck_model import HashSCKNetwork, compute_3d_curvature_loss, compute_hash_sck_loss
+from hash_sck_model import (
+    HashSCKNetwork,
+    KeyframeRoutedHashGrid,
+    compute_3d_curvature_loss,
+    compute_hash_sck_loss,
+)
 from submap_sck import (
     KeyframeChunk,
     SubmapConfig,
@@ -144,6 +149,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     <div class="stat"><div class="stat-label">Throughput</div><div class="stat-value" id="st-rps">--</div></div>
     <div class="stat"><div class="stat-label">Rendered Pts</div><div class="stat-value" id="st-pts">0</div></div>
     <div class="stat" style="grid-column: span 2;"><div class="stat-label">Scene Memory</div><div class="stat-value" id="st-mem">--</div></div>
+    <div class="stat" style="grid-column: span 2;"><div class="stat-label">Raw Training Clouds</div><div class="stat-value" id="st-raw-mem">--</div></div>
   </div>
   <canvas id="loss-canvas" width="280" height="64"></canvas>
   <div class="controls">
@@ -158,6 +164,43 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     <div class="btn-row">
       <button id="btn-cam">Reset Cam</button>
       <button id="btn-chunks">Chunks: Off (B)</button>
+    </div>
+    <div class="btn-row">
+      <button id="btn-raw-scans" style="grid-column: span 2;">Train Scans &amp; Poses: Off (T)</button>
+    </div>
+    <div id="raw-scan-controls" style="display: none; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 6px; margin-top: 2px; flex-direction: column; gap: 6px;">
+      <div class="row">
+        <label for="chk-raw-pts">Raw training points</label>
+        <input id="chk-raw-pts" type="checkbox" checked style="accent-color: #f59e0b; width: 15px; height: 15px;" />
+      </div>
+      <div class="row">
+        <label for="chk-raw-poses">Keyframe poses &amp; path</label>
+        <input id="chk-raw-poses" type="checkbox" checked style="accent-color: #38bdf8; width: 15px; height: 15px;" />
+      </div>
+      <div class="row">
+        <label for="rng-raw-pose">Pose (<span id="lbl-raw-pose">All</span>)</label>
+        <input id="rng-raw-pose" type="range" min="-1" max="0" step="1" value="-1" />
+      </div>
+      <div class="btn-row">
+        <button id="btn-raw-prev">&larr; Prev Pose</button>
+        <button id="btn-raw-next">Next Pose &rarr;</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-raw-all">All Poses</button>
+        <button id="btn-jump-pose" class="primary">Jump Sensor &rarr; Pose</button>
+      </div>
+      <div class="row">
+        <label for="sel-raw-color">Raw color</label>
+        <select id="sel-raw-color">
+          <option value="pose" selected>By Pose ID</option>
+          <option value="amber">Solid Amber</option>
+          <option value="z">Height Z (m)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="rng-raw-size">Raw pt size (<span id="lbl-raw-size">0.06</span>m)</label>
+        <input id="rng-raw-size" type="range" min="0.02" max="0.20" step="0.01" value="0.06" />
+      </div>
     </div>
     <div class="row">
       <label for="sel-geom">Point style (V)</label>
@@ -243,7 +286,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <div class="cbar-labels"><span id="cbar-min">0.0</span><span id="cbar-mid">Range (m)</span><span id="cbar-max">15.0</span></div>
     </div>
   </div>
-  <div class="footer-hint">Mouse drag: Turn &bull; WASD: Move Sensor (Const Z) &bull; Shift: Fast &bull; Scroll: Zoom &bull; B: Chunks</div>
+  <div class="footer-hint">Mouse drag: Turn &bull; WASD: Move Sensor (Const Z) &bull; Shift: Fast &bull; Scroll: Zoom &bull; B: Chunks &bull; T: Train Scans</div>
 </div>
 
 <script type="module">
@@ -307,6 +350,329 @@ function highlightOccupiedChunk() {
     const inside = (sx >= bmin[0] && sx <= bmax[0] && sy >= bmin[1] && sy <= bmax[1]);
     entry.mat.color.setHex(inside ? 0x38bdf8 : 0x64748b);
     entry.mat.opacity = inside ? 0.90 : 0.30;
+  }
+}
+
+// Raw training scans & keyframe pose overlay (toggled with 'T' or HUD button)
+const rawDataGroup = new THREE.Group();
+const rawScansGroup = new THREE.Group();
+const rawPosesGroup = new THREE.Group();
+rawDataGroup.add(rawScansGroup);
+rawDataGroup.add(rawPosesGroup);
+rawDataGroup.visible = false;
+scene.add(rawDataGroup);
+
+let showRawData = false;
+let rawDataLoaded = false;
+let rawDataLoading = false;
+let rawMeta = null;         // { num_points, total_raw_hits, stride, poses: [...], keyframes: [...] }
+let rawXyz = null;          // Float32Array (N * 3)
+let rawPointsObj = null;    // THREE.Points
+let rawPointsMat = null;    // THREE.PointsMaterial
+let rawColorMode = 'pose';
+let rawPtSize = 0.06;
+let rawPoseFilter = -1;     // -1 = all poses, else index into rawMeta.poses
+let rawSelectedPoseMarker = null;
+let rawSelectedPoseTriad = null;
+
+function hslToRgb(h, s, l) {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h * 6) % 2) - 1));
+  const m = l - c * 0.5;
+  let r = 0, g = 0, b = 0;
+  const k = Math.floor(h * 6) % 6;
+  if (k === 0) { r = c; g = x; }
+  else if (k === 1) { r = x; g = c; }
+  else if (k === 2) { g = c; b = x; }
+  else if (k === 3) { g = x; b = c; }
+  else if (k === 4) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [r + m, g + m, b + m];
+}
+
+function rebuildRawScanColors() {
+  if (!rawPointsObj || !rawXyz || !rawMeta) return;
+  const N = rawMeta.num_points;
+  const cols = rawPointsObj.geometry.getAttribute('color').array;
+  const poses = rawMeta.poses || [];
+  if (rawColorMode === 'amber') {
+    for (let i = 0; i < N; i++) {
+      cols[3 * i] = 0.96;
+      cols[3 * i + 1] = 0.62;
+      cols[3 * i + 2] = 0.08;
+    }
+  } else if (rawColorMode === 'z') {
+    let zMin = Infinity, zMax = -Infinity;
+    for (let i = 0; i < N; i++) {
+      const z = rawXyz[3 * i + 2];
+      if (z < zMin) zMin = z;
+      if (z > zMax) zMax = z;
+    }
+    const zSpan = Math.max(zMax - zMin, 1e-3);
+    for (let i = 0; i < N; i++) {
+      const t = (rawXyz[3 * i + 2] - zMin) / zSpan;
+      const [r, g, b] = hslToRgb(0.68 - 0.65 * t, 0.85, 0.56);
+      cols[3 * i] = r;
+      cols[3 * i + 1] = g;
+      cols[3 * i + 2] = b;
+    }
+  } else {
+    // Distinct cyclic color per pose (golden-angle hue shift so neighboring poses contrast cleanly)
+    for (let p = 0; p < poses.length; p++) {
+      const ps = poses[p];
+      const hue = (p * 0.61803398875) % 1.0;
+      const [r, g, b] = hslToRgb(hue, 0.82, 0.60);
+      const end = Math.min(N, ps.start + ps.count);
+      for (let i = ps.start; i < end; i++) {
+        cols[3 * i] = r;
+        cols[3 * i + 1] = g;
+        cols[3 * i + 2] = b;
+      }
+    }
+  }
+  rawPointsObj.geometry.getAttribute('color').needsUpdate = true;
+}
+
+function updateRawPoseSelection() {
+  if (!rawMeta || !rawPointsObj) return;
+  const poses = rawMeta.poses || [];
+  const lbl = document.getElementById('lbl-raw-pose');
+  const rng = document.getElementById('rng-raw-pose');
+  if (rawPoseFilter < 0 || rawPoseFilter >= poses.length) {
+    rawPoseFilter = -1;
+    rawPointsObj.geometry.setDrawRange(0, rawMeta.num_points);
+    if (lbl) lbl.textContent = `All (${poses.length})`;
+    if (rng) rng.value = '-1';
+    if (rawSelectedPoseMarker) rawSelectedPoseMarker.visible = false;
+    if (rawSelectedPoseTriad) rawSelectedPoseTriad.visible = false;
+  } else {
+    const ps = poses[rawPoseFilter];
+    rawPointsObj.geometry.setDrawRange(ps.start, ps.count);
+    const kfTag = ps.is_keyframe ? ' KF' : '';
+    if (lbl) lbl.textContent = `#${ps.id}${kfTag} (${ps.count.toLocaleString()} pts)`;
+    if (rng) rng.value = String(rawPoseFilter);
+    if (rawSelectedPoseMarker && rawSelectedPoseTriad) {
+      rawSelectedPoseMarker.position.set(ps.pos[0], ps.pos[1], ps.pos[2]);
+      rawSelectedPoseMarker.visible = true;
+      const r = ps.rot;
+      const m = new THREE.Matrix4().set(
+        r[0], r[1], r[2], ps.pos[0],
+        r[3], r[4], r[5], ps.pos[1],
+        r[6], r[7], r[8], ps.pos[2],
+        0, 0, 0, 1
+      );
+      rawSelectedPoseTriad.matrixAutoUpdate = false;
+      rawSelectedPoseTriad.matrix.copy(m);
+      rawSelectedPoseTriad.matrixWorldNeedsUpdate = true;
+      rawSelectedPoseTriad.visible = true;
+    }
+  }
+}
+
+function buildRawPosesVisual(meta) {
+  while (rawPosesGroup.children.length > 0) {
+    const ch = rawPosesGroup.children[0];
+    rawPosesGroup.remove(ch);
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) ch.material.dispose();
+  }
+  const poses = meta.poses || [];
+  const keyframes = meta.keyframes || [];
+
+  // 1. Sensor trajectory polyline connecting training poses in order
+  if (poses.length >= 2) {
+    const pathPts = new Float32Array(poses.length * 3);
+    for (let i = 0; i < poses.length; i++) {
+      pathPts[3 * i] = poses[i].pos[0];
+      pathPts[3 * i + 1] = poses[i].pos[1];
+      pathPts[3 * i + 2] = poses[i].pos[2];
+    }
+    const pathGeom = new THREE.BufferGeometry();
+    pathGeom.setAttribute('position', new THREE.BufferAttribute(pathPts, 3));
+    const pathMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.72,
+    });
+    rawPosesGroup.add(new THREE.Line(pathGeom, pathMat));
+  }
+
+  // 2. Batched RGB orientation triads for every training pose (1 draw call)
+  if (poses.length > 0) {
+    const triPos = new Float32Array(poses.length * 6 * 3);
+    const triCol = new Float32Array(poses.length * 6 * 3);
+    for (let i = 0; i < poses.length; i++) {
+      const p = poses[i].pos;
+      const r = poses[i].rot;
+      const L = poses[i].is_keyframe ? 0.65 : 0.38;
+      const base = i * 18;
+      // +X axis (red - forward)
+      triPos[base + 0] = p[0]; triPos[base + 1] = p[1]; triPos[base + 2] = p[2];
+      triPos[base + 3] = p[0] + r[0] * L; triPos[base + 4] = p[1] + r[3] * L; triPos[base + 5] = p[2] + r[6] * L;
+      triCol[base + 0] = 1.0; triCol[base + 1] = 0.28; triCol[base + 2] = 0.28;
+      triCol[base + 3] = 1.0; triCol[base + 4] = 0.28; triCol[base + 5] = 0.28;
+      // +Y axis (green - left)
+      triPos[base + 6] = p[0]; triPos[base + 7] = p[1]; triPos[base + 8] = p[2];
+      triPos[base + 9] = p[0] + r[1] * L; triPos[base + 10] = p[1] + r[4] * L; triPos[base + 11] = p[2] + r[7] * L;
+      triCol[base + 6] = 0.25; triCol[base + 7] = 0.92; triCol[base + 8] = 0.42;
+      triCol[base + 9] = 0.25; triCol[base + 10] = 0.92; triCol[base + 11] = 0.42;
+      // +Z axis (blue - up)
+      triPos[base + 12] = p[0]; triPos[base + 13] = p[1]; triPos[base + 14] = p[2];
+      triPos[base + 15] = p[0] + r[2] * L; triPos[base + 16] = p[1] + r[5] * L; triPos[base + 17] = p[2] + r[8] * L;
+      triCol[base + 12] = 0.30; triCol[base + 13] = 0.62; triCol[base + 14] = 1.0;
+      triCol[base + 15] = 0.30; triCol[base + 16] = 0.62; triCol[base + 17] = 1.0;
+    }
+    const triGeom = new THREE.BufferGeometry();
+    triGeom.setAttribute('position', new THREE.BufferAttribute(triPos, 3));
+    triGeom.setAttribute('color', new THREE.BufferAttribute(triCol, 3));
+    const triMat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85 });
+    rawPosesGroup.add(new THREE.LineSegments(triGeom, triMat));
+
+    // Pose origin dots (InstancedMesh)
+    const dotGeom = new THREE.OctahedronGeometry(0.11, 0);
+    const dotMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.3,
+      metalness: 0.2,
+    });
+    const dotInst = new THREE.InstancedMesh(dotGeom, dotMat, poses.length);
+    const m4 = new THREE.Matrix4();
+    const cTmp = new THREE.Color();
+    for (let i = 0; i < poses.length; i++) {
+      const p = poses[i].pos;
+      const sc = poses[i].is_keyframe ? 1.5 : 0.9;
+      m4.makeTranslation(p[0], p[1], p[2]).scale(new THREE.Vector3(sc, sc, sc));
+      dotInst.setMatrixAt(i, m4);
+      cTmp.setHex(poses[i].is_keyframe ? 0xf59e0b : 0x38bdf8);
+      dotInst.setColorAt(i, cTmp);
+    }
+    dotInst.instanceMatrix.needsUpdate = true;
+    if (dotInst.instanceColor) dotInst.instanceColor.needsUpdate = true;
+    rawPosesGroup.add(dotInst);
+  }
+
+  // 3. Dedicated submap keyframe anchor diamonds (when running --submap)
+  if (keyframes.length > 0) {
+    const kfGeom = new THREE.OctahedronGeometry(0.28, 0);
+    const kfMat = new THREE.MeshBasicMaterial({ color: 0xffffff, wireframe: true });
+    const kfInst = new THREE.InstancedMesh(kfGeom, kfMat, keyframes.length);
+    const m4 = new THREE.Matrix4();
+    const cTmp = new THREE.Color();
+    for (let i = 0; i < keyframes.length; i++) {
+      const p = keyframes[i].pos;
+      m4.makeTranslation(p[0], p[1], p[2]);
+      kfInst.setMatrixAt(i, m4);
+      cTmp.setHex(keyframes[i].is_ring ? 0xa78bfa : 0xfacc15);
+      kfInst.setColorAt(i, cTmp);
+    }
+    kfInst.instanceMatrix.needsUpdate = true;
+    if (kfInst.instanceColor) kfInst.instanceColor.needsUpdate = true;
+    rawPosesGroup.add(kfInst);
+  }
+
+  // 4. Selected-pose bright highlight sphere + bold axes
+  rawSelectedPoseMarker = new THREE.Mesh(
+    new THREE.SphereGeometry(0.24, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xfef08a, wireframe: true })
+  );
+  rawSelectedPoseMarker.visible = false;
+  rawPosesGroup.add(rawSelectedPoseMarker);
+
+  rawSelectedPoseTriad = new THREE.AxesHelper(1.25);
+  rawSelectedPoseTriad.visible = false;
+  rawPosesGroup.add(rawSelectedPoseTriad);
+}
+
+async function ensureRawScansLoaded() {
+  if (rawDataLoaded || rawDataLoading) return;
+  rawDataLoading = true;
+  const btn = document.getElementById('btn-raw-scans');
+  if (btn) btn.textContent = 'Loading Raw Scans...';
+  try {
+    const resp = await fetch('/api/train_scans', { cache: 'no-store' });
+    if (resp.status !== 200) {
+      rawDataLoading = false;
+      updateRawScansUI();
+      return;
+    }
+    const buf = await resp.arrayBuffer();
+    const dv = new DataView(buf);
+    const metaLen = dv.getUint32(0, true);
+    const metaStr = new TextDecoder().decode(new Uint8Array(buf, 4, metaLen));
+    rawMeta = JSON.parse(metaStr);
+    const pad = (4 - (metaLen % 4)) % 4;
+    const dataOffset = 4 + metaLen + pad;
+    rawXyz = new Float32Array(buf, dataOffset, rawMeta.num_points * 3);
+
+    // Build Points geometry
+    while (rawScansGroup.children.length > 0) {
+      const ch = rawScansGroup.children[0];
+      rawScansGroup.remove(ch);
+      if (ch.geometry) ch.geometry.dispose();
+      if (ch.material) ch.material.dispose();
+    }
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(rawXyz, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(rawMeta.num_points * 3), 3));
+    rawPointsMat = new THREE.PointsMaterial({
+      size: rawPtSize,
+      sizeAttenuation: true,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.92,
+    });
+    rawPointsObj = new THREE.Points(geom, rawPointsMat);
+    rawPointsObj.frustumCulled = false;
+    rawScansGroup.add(rawPointsObj);
+
+    rebuildRawScanColors();
+    buildRawPosesVisual(rawMeta);
+
+    const rng = document.getElementById('rng-raw-pose');
+    if (rng) {
+      rng.min = '-1';
+      rng.max = String(Math.max(0, (rawMeta.poses || []).length - 1));
+      rng.value = '-1';
+    }
+    rawPoseFilter = -1;
+    updateRawPoseSelection();
+    rawDataLoaded = true;
+  } catch (e) {
+    console.error('Failed to load /api/train_scans:', e);
+  }
+  rawDataLoading = false;
+  updateRawScansUI();
+}
+
+function updateRawScansUI() {
+  const btn = document.getElementById('btn-raw-scans');
+  const panel = document.getElementById('raw-scan-controls');
+  rawDataGroup.visible = showRawData;
+  const chkPts = document.getElementById('chk-raw-pts');
+  const chkPoses = document.getElementById('chk-raw-poses');
+  rawScansGroup.visible = showRawData && (!chkPts || chkPts.checked);
+  rawPosesGroup.visible = showRawData && (!chkPoses || chkPoses.checked);
+  if (panel) panel.style.display = showRawData ? 'flex' : 'none';
+  if (btn) {
+    if (showRawData) {
+      const nP = rawMeta ? (rawMeta.poses || []).length : 0;
+      const nK = rawMeta && rawMeta.keyframes && rawMeta.keyframes.length > 0 ? ` / ${rawMeta.keyframes.length} KF` : '';
+      btn.textContent = rawDataLoaded
+        ? `Train Scans & Poses: On (${nP}p${nK}) (T)`
+        : 'Train Scans & Poses: Loading...';
+      btn.classList.add('primary');
+    } else {
+      btn.textContent = 'Train Scans & Poses: Off (T)';
+      btn.classList.remove('primary');
+    }
+  }
+}
+
+function toggleRawScans() {
+  showRawData = !showRawData;
+  updateRawScansUI();
+  if (showRawData && !rawDataLoaded) {
+    ensureRawScansLoaded();
   }
 }
 
@@ -903,6 +1269,7 @@ async function loadScene() {
     if (data.model) document.getElementById('hud-title').textContent = `LiZARD Live (${data.model.toUpperCase()} SCK)`;
     if (data.model_mem_str) document.getElementById('st-mem').textContent = data.model_mem_str;
     else if (data.model_mem_mb !== undefined) document.getElementById('st-mem').textContent = `${data.model_mem_mb.toFixed(2)} MB`;
+    if (data.raw_train_mem_str) document.getElementById('st-raw-mem').textContent = data.raw_train_mem_str;
     if (data.no_gt_scene) gtMode = 'off';
     else if (data.gt_style) gtMode = data.gt_style;
     if (data.point_style) {
@@ -926,6 +1293,11 @@ async function loadScene() {
     if (data.show_unobserved !== undefined) {
       showUnobs = Boolean(data.show_unobserved);
       updateUnobsButton();
+    }
+    if (data.show_train_scans) {
+      showRawData = true;
+      updateRawScansUI();
+      ensureRawScansLoaded();
     }
     syncMeshControlsUI();
     if (data.color_by) {
@@ -1336,6 +1708,57 @@ function toggleChunkBounds() {
   updateChunksButton();
 }
 document.getElementById('btn-chunks').addEventListener('click', toggleChunkBounds);
+document.getElementById('btn-raw-scans').addEventListener('click', toggleRawScans);
+document.getElementById('chk-raw-pts').addEventListener('change', updateRawScansUI);
+document.getElementById('chk-raw-poses').addEventListener('change', updateRawScansUI);
+document.getElementById('rng-raw-pose').addEventListener('input', (e) => {
+  rawPoseFilter = parseInt(e.target.value, 10);
+  updateRawPoseSelection();
+});
+document.getElementById('btn-raw-prev').addEventListener('click', () => {
+  if (!rawMeta || !rawMeta.poses || rawMeta.poses.length === 0) return;
+  if (rawPoseFilter <= 0) rawPoseFilter = rawMeta.poses.length - 1;
+  else rawPoseFilter -= 1;
+  updateRawPoseSelection();
+});
+document.getElementById('btn-raw-next').addEventListener('click', () => {
+  if (!rawMeta || !rawMeta.poses || rawMeta.poses.length === 0) return;
+  if (rawPoseFilter < 0 || rawPoseFilter >= rawMeta.poses.length - 1) rawPoseFilter = 0;
+  else rawPoseFilter += 1;
+  updateRawPoseSelection();
+});
+document.getElementById('btn-raw-all').addEventListener('click', () => {
+  rawPoseFilter = -1;
+  updateRawPoseSelection();
+});
+document.getElementById('btn-jump-pose').addEventListener('click', () => {
+  if (!rawMeta || !rawMeta.poses || rawMeta.poses.length === 0) return;
+  const idx = rawPoseFilter >= 0 ? rawPoseFilter : 0;
+  const ps = rawMeta.poses[idx];
+  if (!ps) return;
+  const targetPos = new THREE.Vector3(ps.pos[0], ps.pos[1], ps.pos[2]);
+  const camDelta = camera.position.clone().sub(controls.target);
+  sensorZ = ps.pos[2];
+  sensorMarker.position.copy(targetPos);
+  sensorLight.position.copy(targetPos);
+  controls.target.copy(targetPos);
+  camera.position.copy(targetPos).add(camDelta);
+  controls.update();
+  highlightOccupiedChunk();
+  sendControl('set_sensor_pos', { pos: [ps.pos[0], ps.pos[1], ps.pos[2]], use_z: true });
+});
+document.getElementById('sel-raw-color').addEventListener('change', (e) => {
+  rawColorMode = e.target.value;
+  rebuildRawScanColors();
+});
+document.getElementById('rng-raw-size').addEventListener('input', (e) => {
+  rawPtSize = parseFloat(e.target.value);
+  document.getElementById('lbl-raw-size').textContent = rawPtSize.toFixed(2);
+  if (rawPointsMat) {
+    rawPointsMat.size = rawPtSize;
+    rawPointsMat.needsUpdate = true;
+  }
+});
 
 const GEOM_CYCLE = ['patches', 'mesh', 'mesh+patches', 'spheres', 'points'];
 const GT_CYCLE = ['transparent', 'both', 'wireframe', 'off'];
@@ -1366,6 +1789,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'm') sendControl('toggle_method');
   else if (k === 'u') toggleUnobs();
   else if (k === 'b') toggleChunkBounds();
+  else if (k === 't') toggleRawScans();
   else if (k === 'v') {
     geomMode = GEOM_CYCLE[(GEOM_CYCLE.indexOf(geomMode) + 1) % GEOM_CYCLE.length];
     document.getElementById('sel-geom').value = geomMode;
@@ -2063,6 +2487,172 @@ def load_trajectory_poses(
     return poses
 
 
+def compute_raw_training_storage_str(data_dir: Path, hit_masks: np.ndarray) -> str:
+    """Computes human-readable storage footprint of the raw training LiDAR clouds (XYZ + on-disk files)."""
+    n_hits = int((hit_masks > 0.5).sum())
+    xyz_mb = (n_hits * 12) / 1e6  # uncompressed float32 (x, y, z) = 12 bytes/point
+    consolidated = data_dir / "training_scans.npz"
+    scans_dir = data_dir / "scans"
+    disk_bytes = 0
+    if consolidated.exists():
+        disk_bytes = consolidated.stat().st_size
+    elif scans_dir.exists():
+        disk_bytes = sum(f.stat().st_size for f in scans_dir.glob("scan_*.npz"))
+    disk_mb = disk_bytes / 1e6
+    hits_str = f"{n_hits / 1e6:.2f}M" if n_hits >= 1_000_000 else f"{n_hits / 1e3:.1f}k"
+    if disk_mb > 0.0:
+        return f"{xyz_mb:.1f} MB XYZ ({hits_str} pts) • {disk_mb:.1f} MB disk"
+    return f"{xyz_mb:.1f} MB XYZ ({hits_str} pts)"
+
+
+def build_raw_train_scans_blob(
+    data_dir: Path,
+    rays_o: np.ndarray,
+    rays_d: np.ndarray,
+    hit_ranges: np.ndarray,
+    hit_masks: np.ndarray,
+    scene_cfg: Dict[str, Any],
+    keyframe_chunks: Optional[List[KeyframeChunk]] = None,
+    keyframe_poses: Optional[List[torch.Tensor]] = None,
+    traj_kf_count: int = 0,
+    max_points: int = 400_000,
+) -> bytes:
+    """Packs raw training LiDAR hit scans + sensor/keyframe poses into a binary blob for /api/train_scans."""
+    spr = max(1, int(scene_cfg.get("samples_per_ray", 1)))
+    pose_indices: Optional[np.ndarray] = None
+    sensor_positions: Optional[np.ndarray] = None
+    sensor_rotations: Optional[np.ndarray] = None
+
+    consolidated = data_dir / "training_scans.npz"
+    if consolidated.exists():
+        npz = np.load(consolidated)
+        if "pose_indices" in npz.files and len(npz["pose_indices"]) == len(rays_o):
+            pose_indices = npz["pose_indices"].astype(np.int32)
+        if "sensor_positions" in npz.files:
+            sensor_positions = npz["sensor_positions"].astype(np.float32)
+        if "sensor_rotations" in npz.files:
+            sensor_rotations = npz["sensor_rotations"].astype(np.float32)
+
+    # Fallback: group by rounded ray origin if pose_indices is absent
+    if pose_indices is None:
+        rounded = np.round(rays_o, 3)
+        uniq_o, inv = np.unique(rounded, axis=0, return_inverse=True)
+        pose_indices = inv.astype(np.int32)
+        sensor_positions = uniq_o.astype(np.float32)
+
+    uniq_pids = np.unique(pose_indices)
+    id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+    # Collect submap keyframe anchor transforms if running in --submap mode
+    kf_payload: List[Dict[str, Any]] = []
+    kf_positions: Optional[np.ndarray] = None
+    if keyframe_chunks:
+        kf_pos_list = []
+        for idx, ch in enumerate(keyframe_chunks):
+            T = ch.T_world_from_kf.detach().cpu().numpy()
+            t_vec = [round(float(v), 4) for v in T[:3, 3]]
+            r_mat = [round(float(v), 5) for v in T[:3, :3].reshape(-1)]
+            is_ring = (traj_kf_count > 0) and (int(ch.chunk_id) >= traj_kf_count)
+            kf_payload.append({
+                "id": int(ch.chunk_id),
+                "pos": t_vec,
+                "rot": r_mat,
+                "is_ring": bool(is_ring),
+            })
+            if not is_ring:
+                kf_pos_list.append(T[:3, 3].astype(np.float32))
+        if kf_pos_list:
+            kf_positions = np.stack(kf_pos_list, axis=0)
+    elif keyframe_poses:
+        kf_pos_list = []
+        for idx, T_kf in enumerate(keyframe_poses):
+            T = T_kf.detach().cpu().numpy()
+            t_vec = [round(float(v), 4) for v in T[:3, 3]]
+            r_mat = [round(float(v), 5) for v in T[:3, :3].reshape(-1)]
+            kf_payload.append({
+                "id": int(idx),
+                "pos": t_vec,
+                "rot": r_mat,
+                "is_ring": False,
+            })
+            kf_pos_list.append(T[:3, 3].astype(np.float32))
+        if kf_pos_list:
+            kf_positions = np.stack(kf_pos_list, axis=0)
+
+    # Extract sample-0 hit points per pose
+    per_pose_pts: List[Tuple[int, np.ndarray, List[float], List[float], bool]] = []
+    total_raw_hits = 0
+    for pid in uniq_pids:
+        sel = np.flatnonzero(pose_indices == pid)
+        if spr > 1 and (len(sel) % spr == 0):
+            sel = sel[: len(sel) // spr]
+        m = hit_masks[sel] > 0.5
+        sel_h = sel[m]
+        pts = rays_o[sel_h] + hit_ranges[sel_h, None] * rays_d[sel_h]
+        total_raw_hits += len(pts)
+
+        if sensor_positions is not None and 0 <= int(pid) < len(sensor_positions):
+            p_vec = sensor_positions[int(pid)]
+        elif len(sel) > 0:
+            p_vec = rays_o[sel[0]]
+        else:
+            p_vec = np.zeros(3, dtype=np.float32)
+
+        if sensor_rotations is not None and 0 <= int(pid) < len(sensor_rotations):
+            r_list = [round(float(v), 5) for v in sensor_rotations[int(pid)].reshape(-1)]
+        else:
+            r_list = id_rot
+
+        is_kf = False
+        if kf_positions is not None and len(kf_positions) > 0:
+            d_min = float(np.linalg.norm(kf_positions - p_vec[None, :], axis=1).min())
+            is_kf = d_min < 0.25
+
+        per_pose_pts.append((
+            int(pid),
+            pts.astype(np.float32),
+            [round(float(v), 4) for v in p_vec],
+            r_list,
+            is_kf,
+        ))
+
+    stride = max(1, math.ceil(total_raw_hits / max(1, max_points)))
+    chunks_xyz: List[np.ndarray] = []
+    poses_meta: List[Dict[str, Any]] = []
+    cursor = 0
+    for pid, pts, p_list, r_list, is_kf in per_pose_pts:
+        pts_sub = pts[::stride] if stride > 1 else pts
+        cnt = int(len(pts_sub))
+        poses_meta.append({
+            "id": pid,
+            "pos": p_list,
+            "rot": r_list,
+            "start": cursor,
+            "count": cnt,
+            "is_keyframe": is_kf,
+        })
+        if cnt > 0:
+            chunks_xyz.append(pts_sub)
+            cursor += cnt
+
+    xyz_all = (
+        np.ascontiguousarray(np.concatenate(chunks_xyz, axis=0), dtype=np.float32)
+        if chunks_xyz
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    meta = {
+        "num_points": int(xyz_all.shape[0]),
+        "total_raw_hits": int(total_raw_hits),
+        "stride": int(stride),
+        "poses": poses_meta,
+        "keyframes": kf_payload,
+    }
+    meta_bytes = json.dumps(meta).encode("utf-8")
+    pad = (-len(meta_bytes)) % 4
+    header = struct.pack("<I", len(meta_bytes)) + meta_bytes + (b"\x00" * pad)
+    return header + xyz_all.tobytes()
+
+
 def chunk_world_aabb(chunk: KeyframeChunk, use_core: bool = False) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
     """Computes world-space axis-aligned bounding box enclosing a KeyframeChunk's local cube."""
     b = chunk.core_bound if use_core else chunk.bound
@@ -2120,13 +2710,15 @@ def _eval_hash_points_gpu(
         j = min(i + chunk_size, N)
         p = pts_flat[i:j]
         h = orig.hash_grid(p)
-        parts = [h, p / bound]
+        parts = [h]
+        if getattr(orig, "use_coords_in_cdf", True):
+            parts.append(p / bound)
         if orig.use_viewdir:
             parts.append(torch.zeros_like(p))
         if not orig.local_cdf:
             hidden_dim = orig.ray_proj.out_features
             parts.append(torch.zeros((j - i, hidden_dim), device=pts_flat.device, dtype=torch.float32))
-        feat = orig.cdf_mlp(torch.cat(parts, dim=-1))
+        feat = orig.cdf_mlp(parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1))
         raw = orig.cdf_out(feat).squeeze(-1)
         if orig.cdf_mode == "softmax":
             # In softmax mode, learned logits span ~[-2 (air), +4 (porous), +6 (pillar), +11 (wall)].
@@ -3028,7 +3620,12 @@ class OnlineVisibilityGrid:
 class LiveServerState:
     """Thread-safe container holding the latest pre-packed binary point cloud frame."""
 
-    def __init__(self, scene_payload: Dict[str, Any], args: argparse.Namespace):
+    def __init__(
+        self,
+        scene_payload: Dict[str, Any],
+        args: argparse.Namespace,
+        raw_scans_blob: Optional[bytes] = None,
+    ):
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
@@ -3039,6 +3636,7 @@ class LiveServerState:
         self.unobs_dirty_event = threading.Event()
 
         self.scene_json = json.dumps(scene_payload).encode("utf-8")
+        self.raw_scans_blob: Optional[bytes] = raw_scans_blob
         self.render_method = args.render_method
         self.render_pos = [float(v) for v in scene_payload["render_pos"]]
         self.render_z_const = float(self.render_pos[2])
@@ -3315,6 +3913,18 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
                     self.send_header("Content-Length", str(len(blob)))
                     self.end_headers()
                     self.wfile.write(blob)
+            elif parsed.path == "/api/train_scans":
+                blob = state.raw_scans_blob
+                if blob is None:
+                    self.send_response(204)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -3377,6 +3987,8 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
                 pos = payload.get("pos", None)
                 if isinstance(pos, (list, tuple)) and len(pos) >= 2:
                     with state.lock:
+                        if payload.get("use_z") and len(pos) >= 3:
+                            state.render_z_const = float(pos[2])
                         state.render_pos = [float(pos[0]), float(pos[1]), state.render_z_const]
                     state.sensor_dirty_event.set()
                     state.rerender_event.set()
@@ -3430,7 +4042,7 @@ def make_optimizer_and_scheduler(
             lr_hash=args.lr_hash,
             lr_shift_hash=args.lr_shift_hash,
         )
-        mlp_params = list(param_groups[-1]["params"])
+        mlp_params = orig.trainable_mlp_parameters()
         optimizer = torch.optim.Adam(
             param_groups,
             betas=(0.9, 0.99),
@@ -3525,19 +4137,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clump-isolate", type=float, default=0.45, help="Difference-of-Gaussians clump isolation strength in [0, 1] (default: 0.45)")
     parser.add_argument("--mesh-res", type=int, default=96, help="Initial Marching Cubes grid resolution (default: 96)")
     parser.add_argument("--mesh-chunk-size", type=float, default=16.0, help="XY chunk size in meters for spiral Marching Cubes (0 = single global chunk, default: 16.0)")
-    parser.add_argument("--submap", action="store_true", help="Train a separate keyframe-anchored HashSCKNetwork (unique UDF + HashGrid + MLP) per overlapping chunk")
-    parser.add_argument("--submap-low-vram", action="store_true", help="(--submap) Stream chunk rays & train sequentially to keep VRAM < 1 GiB (auto-enabled on <=8GB GPUs)")
-    parser.add_argument("--submap-bound", type=float, default=10.0, help="(--submap) Half-extent in meters of each keyframe chunk's local cube [-bound, +bound]^3 (default: 10.0)")
-    parser.add_argument("--submap-core", type=float, default=None, help="(--submap) Inner core half-extent for Marching Cubes (default: 0.75 * submap-bound)")
-    parser.add_argument("--submap-spawn-dist", type=float, default=10.0, help="(--submap) Min translation (m) between spawned keyframe chunks (default: 10.0)")
-    parser.add_argument("--submap-spawn-angle", type=float, default=90.0, help="(--submap) Min rotation (deg) between spawned keyframe chunks (default: 90.0)")
-    parser.add_argument("--submap-hashmap-log2", type=int, default=16, help="(--submap) log2_hashmap_size per chunk (default: 16)")
-    parser.add_argument("--submap-ring", type=int, default=1, help="(--submap) Number of extra circumscribing chunk rings around trajectory keyframes to capture off-trail hits (default: 1; 0 disables)")
+    parser.add_argument("--submap", action="store_true", help="Train loop-closure-ready keyframe-anchored local HashGrid3Ds simultaneously by ray (shared SE(3)-invariant MLP)")
+    parser.add_argument("--submap-legacy", action="store_true", help="Use legacy chunk-by-chunk Beer-Lambert chained --submap mode instead of simultaneous ray-routed submaps")
+    parser.add_argument("--submap-low-vram", action="store_true", help="(--submap-legacy) Stream chunk rays & train sequentially to keep VRAM < 1 GiB")
+    parser.add_argument("--submap-bound", type=float, default=22.0, help="(--submap) Half-extent in meters of each keyframe's local hash cube [-bound, +bound]^3 (default: 22.0)")
+    parser.add_argument("--submap-core", type=float, default=None, help="(--submap-legacy) Inner core half-extent for Marching Cubes (default: 0.75 * submap-bound)")
+    parser.add_argument("--submap-spawn-dist", type=float, default=18.0, help="(--submap) Min translation (m) between spawned keyframe anchors (default: 18.0)")
+    parser.add_argument("--submap-spawn-angle", type=float, default=90.0, help="(--submap-legacy) Min rotation (deg) between spawned keyframe chunks (default: 90.0)")
+    parser.add_argument("--submap-hashmap-log2", type=int, default=15, help="(--submap) log2_hashmap_size per keyframe chunk (default: 15)")
+    parser.add_argument("--submap-blend", type=float, default=0.0, help="(--submap) Smooth Top-2 seam blend width in meters around Voronoi boundary (default: 0.0 = fast hard Voronoi)")
+    parser.add_argument("--submap-ring", type=int, default=0, help="(--submap-legacy) Extra circumscribing perimeter chunk rings (default: 0)")
     parser.add_argument("--show-unobserved", action="store_true", help="Show translucent 3D overlay of unobserved/blind-zone regions on startup")
+    parser.add_argument("--show-train-scans", action="store_true", help="Show raw training LiDAR scans and keyframe/sensor poses overlay on startup")
     parser.add_argument("--no-mask-unobserved", action="store_true", help="Do not mask Marching Cubes mesh to online-observed voxels")
     parser.add_argument("--gt-style", type=str, choices=["transparent", "both", "wireframe", "off"], default="transparent", help="Initial ground-truth scene overlay style (default: transparent)")
     parser.add_argument("--no-gt-scene", action="store_true", help="Hide ground-truth room overlay on startup (alias for --gt-style off)")
     parser.add_argument("--save-checkpoint", type=str, default=None, help="Optional path to save trained model weights (.pt)")
+    parser.add_argument("--coord-free", action="store_true", help="(Hash model) Drop world x_mid from cdf_mlp for a strictly SE(3)/loop-closure-invariant decoder")
+    parser.add_argument("--save-decoder", type=str, default=None, help="(Hash model) Save compact pretrained MLP decoder (cdf_mlp + cdf_out + ray_drop_head, ~24 KB) to .pt")
+    parser.add_argument("--load-decoder", type=str, default=None, help="(Hash model) Load pretrained MLP decoder (.pt) and share it across all chunks in --submap mode")
+    parser.add_argument("--freeze-decoder", action="store_true", help="(Hash model) Freeze the MLP decoder (SHINE-style) so only hash grid(s) train")
     return parser.parse_args()
 
 
@@ -3556,8 +4175,17 @@ def run_submap_live(
     """Runs live training + spiral Marching Cubes with a unique HashSCKNetwork (UDF+HashGrid+MLP) per keyframe chunk."""
     bound = float(args.submap_bound)
     core_bound = float(args.submap_core) if args.submap_core is not None else float(0.75 * bound)
-    eff_s_max = float(args.s_max) if args.s_max is not None else min(2.0 * bound, 20.0)
+    eff_s_max = float(args.s_max) if args.s_max is not None else min(2.0 * bound, 30.0)
     args.s_max = eff_s_max
+
+    decoder_state: Optional[Dict[str, Any]] = None
+    if args.load_decoder:
+        decoder_state = torch.load(args.load_decoder, map_location="cpu", weights_only=True)
+        print(f"[Submap] Loaded pretrained decoder from {args.load_decoder}", flush=True)
+
+    use_coords_in_cdf = not bool(args.coord_free)
+    if decoder_state is not None and "use_coords_in_cdf" in decoder_state:
+        use_coords_in_cdf = bool(decoder_state["use_coords_in_cdf"])
 
     cfg_kwargs: Dict[str, Any] = {
         "bound": bound,
@@ -3569,13 +4197,22 @@ def run_submap_live(
         "lr_mlp": float(args.lr_mlp),
         "lr_hash": float(args.lr_hash),
         "coarse_to_fine": not args.no_coarse_to_fine,
+        "use_coords_in_cdf": use_coords_in_cdf,
         "device": str(device),
     }
+    if decoder_state is not None:
+        for dk in ("hidden_dim", "cdf_mlp_layers", "n_levels", "n_features", "cdf_mode", "density_act"):
+            if dk in decoder_state:
+                cfg_kwargs[dk] = decoder_state[dk]
     for key, val in {
         "num_knots": args.num_knots,
         "hidden_dim": args.hidden_dim,
+        "cdf_mlp_layers": args.cdf_mlp_layers,
+        "n_levels": args.n_levels,
+        "max_resolution": args.max_resolution,
         "num_rounds": args.num_rounds,
         "cdf_mode": args.cdf_mode,
+        "density_act": args.density_act,
         "knot_mode": args.knot_mode,
         "udf_grid_res": args.udf_res,
         "udf_active_frac": args.udf_active_frac,
@@ -3720,6 +4357,22 @@ def run_submap_live(
     mgr.chunks = valid_chunks
     if not mgr.chunks:
         raise RuntimeError("No submap chunks received overlapping training rays.")
+
+    # Optional SHINE-style shared (and/or frozen) pretrained decoder across all keyframe chunks
+    if decoder_state is not None or args.freeze_decoder:
+        anchor_model = mgr.chunks[0].model
+        if decoder_state is not None:
+            anchor_model.load_decoder_state(decoder_state, freeze=bool(args.freeze_decoder))
+        elif args.freeze_decoder:
+            anchor_model.freeze_decoder(True)
+        for c in mgr.chunks[1:]:
+            c.model.share_decoder_from(anchor_model, freeze=bool(args.freeze_decoder))
+        tag = "FROZEN " if args.freeze_decoder else ""
+        src_tag = f" (from {args.load_decoder})" if decoder_state is not None else ""
+        print(
+            f"[Submap] Sharing ONE {tag}SE(3)-invariant decoder across all {len(mgr.chunks)} chunks{src_tag}",
+            flush=True,
+        )
     if low_vram_submap:
         steps_per_epoch = sum(max(1, len(chunk_cpu_rays[c.chunk_id][0]) // max(1, chunk_cpu_rays[c.chunk_id][4])) for c in mgr.chunks)
     else:
@@ -3791,15 +4444,21 @@ def run_submap_live(
         init_elev_min, init_elev_max, init_channels, args.render_pos
     )
 
-    param_bytes = sum(
-        sum(p.numel() * p.element_size() for p in c.model.parameters()) for c in mgr.chunks
-    )
+    seen_p = set()
+    param_bytes = 0
+    total_params = 0
+    for c in mgr.chunks:
+        for p in c.model.parameters():
+            if id(p) not in seen_p:
+                seen_p.add(id(p))
+                param_bytes += p.numel() * p.element_size()
+                total_params += p.numel()
     buf_bytes = sum(
         sum(b.numel() * b.element_size() for b in c.model.buffers()) for c in mgr.chunks
     )
-    total_params = sum(sum(p.numel() for p in c.model.parameters()) for c in mgr.chunks)
     model_mem_mb = (param_bytes + buf_bytes) / 1e6
-    model_mem_str = f"{len(mgr.chunks)} chunks • {model_mem_mb:.1f} MB ({total_params / 1e6:.2f}M params)"
+    shared_tag = " • 1 frozen MLP" if args.freeze_decoder else (" • 1 shared MLP" if decoder_state is not None else "")
+    model_mem_str = f"{len(mgr.chunks)} chunks{shared_tag} • {model_mem_mb:.1f} MB ({total_params / 1e6:.2f}M params)"
 
     mesh_library: Dict[str, Any] = {}
     mesh_paths = sorted({
@@ -3823,6 +4482,7 @@ def run_submap_live(
         "model": "submap-hash",
         "model_mem_mb": model_mem_mb,
         "model_mem_str": model_mem_str,
+        "raw_train_mem_str": compute_raw_training_storage_str(data_dir, hit_masks),
         "s_max": eff_s_max,
         "render_pos": args.render_pos,
         "no_gt_scene": args.no_gt_scene,
@@ -3836,6 +4496,7 @@ def run_submap_live(
         "clump_isolate": args.clump_isolate,
         "mask_unobserved": not args.no_mask_unobserved,
         "show_unobserved": args.show_unobserved,
+        "show_train_scans": args.show_train_scans,
         "mesh_res": args.mesh_res,
         "mesh_chunk_size": 2.0 * bound,
         "mesh_ncx": len(mgr.chunks),
@@ -3844,7 +4505,17 @@ def run_submap_live(
         "scene_objects": scene_cfg.get("scene_objects", []),
         "mesh_library": mesh_library,
     }
-    state = LiveServerState(scene_payload=scene_payload, args=args)
+    raw_scans_blob = build_raw_train_scans_blob(
+        data_dir=data_dir,
+        rays_o=rays_o,
+        rays_d=rays_d,
+        hit_ranges=hit_ranges,
+        hit_masks=hit_masks,
+        scene_cfg=scene_cfg,
+        keyframe_chunks=mgr.chunks,
+        traj_kf_count=n_traj_chunks,
+    )
+    state = LiveServerState(scene_payload=scene_payload, args=args, raw_scans_blob=raw_scans_blob)
     server = start_http_server(state, args.host, args.port)
     url = f"http://{args.host}:{server.server_port}"
     print(f"\n>>> Live 3D Submap Viewer running at: {url}  (Ctrl+C to stop) <<<\n", flush=True)
@@ -4193,10 +4864,14 @@ def run_submap_live(
 
             restarted = False
             if low_vram_submap:
-                # Sequential low-VRAM training: keep ONLY 1 chunk's batcher + optimizer in GPU VRAM at once
+                # Sequential low-VRAM training: keep ONLY 1 chunk's batcher + optimizer in GPU VRAM at once.
+                # Order chunks outward from the virtual sensor so the visible chunk trains & renders immediately!
                 t_all0 = time.perf_counter()
                 total_rays_done = 0
-                for idx_c, c in enumerate(mgr.chunks):
+                with state.lock:
+                    start_pos = list(state.render_pos)
+                train_chunks = spiral_submap_order(mgr.chunks, start_pos, ring_step=submap_cfg.spawn_dist)
+                for idx_c, c in enumerate(train_chunks):
                     if state.stop_event.is_set():
                         break
                     co, cd, cr, cm, b_sz = chunk_cpu_rays[c.chunk_id]
@@ -4207,8 +4882,9 @@ def run_submap_live(
                     c_steps_ep = max(1, len(batcher))
                     c_total_steps = max(1, args.epochs * c_steps_ep)
                     c_ctf_steps = max(1.0, float(submap_cfg.ctf_end_frac) * c_total_steps)
+                    c_vis_every = max(16, int(round(args.vis_every * c_steps_ep)))
                     pgs = c.model.parameter_groups(lr_mlp=args.lr_mlp, lr_hash=args.lr_hash)
-                    c_mlp_params = list(pgs[-1]["params"])
+                    c_mlp_params = c.model.trainable_mlp_parameters()
                     opt = torch.optim.Adam(pgs, betas=(0.9, 0.99), eps=1e-15, fused=(device.type == "cuda"))
                     sched = torch.optim.lr_scheduler.LambdaLR(
                         opt,
@@ -4221,17 +4897,40 @@ def run_submap_live(
                     c.model.train()
                     c_step = 0
                     c_t0 = time.perf_counter()
+                    win_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                    win_b = 0
                     for epoch in range(args.epochs):
                         ep_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
                         ep_b = 0
                         for batch in batcher:
+                            if state.stop_event.is_set():
+                                break
                             if state.reset_event.is_set():
                                 state.reset_event.clear()
                                 state.pause_event.clear()
                                 for c_r in mgr.chunks:
                                     c_r.model.reset_weights()
+                                if decoder_state is not None or args.freeze_decoder:
+                                    anchor_m = mgr.chunks[0].model
+                                    if decoder_state is not None:
+                                        anchor_m.load_decoder_state(decoder_state, freeze=bool(args.freeze_decoder))
+                                    elif args.freeze_decoder:
+                                        anchor_m.freeze_decoder(True)
+                                    for c_r in mgr.chunks[1:]:
+                                        c_r.model.share_decoder_from(anchor_m, freeze=bool(args.freeze_decoder))
                                 restarted = True
                                 break
+                            while state.pause_event.is_set() and not state.stop_event.is_set():
+                                if state.reset_event.is_set():
+                                    break
+                                if state.rerender_event.is_set():
+                                    state.rerender_event.clear()
+                                    eff_ep = args.epochs * (idx_c + (c_step / c_total_steps)) / len(train_chunks)
+                                    push_render(eff_ep, global_step, last_loss, last_rps, "Paused", append_loss=False)
+                                time.sleep(0.05)
+                            if state.reset_event.is_set() or state.stop_event.is_set():
+                                break
+
                             ctf_prog = min(1.0, c_step / c_ctf_steps)
                             if use_ctf:
                                 c.model.set_coarse_to_fine_progress(ctf_prog)
@@ -4263,35 +4962,58 @@ def run_submap_live(
                                 if c.model.lambda_hash_l2 > 0.0:
                                     loss = loss + (reg_scale * c.model.lambda_hash_l2) * c.model.fine_hash_l2_loss()
                             loss.backward()
-                            torch.nn.utils.clip_grad_norm_(c_mlp_params, 5.0)
+                            if c_mlp_params:
+                                torch.nn.utils.clip_grad_norm_(c_mlp_params, 5.0)
                             opt.step()
                             sched.step()
-                            ep_loss_gpu += loss.detach()
+                            l_det = loss.detach()
+                            ep_loss_gpu += l_det
+                            win_loss_gpu += l_det
                             ep_b += 1
+                            win_b += 1
                             c_step += 1
                             global_step += 1
                             total_rays_done += ray_o.shape[0]
-                        if restarted:
+
+                            do_vis = (c_step % c_vis_every == 0) or state.rerender_event.is_set()
+                            if do_vis:
+                                is_manual = state.rerender_event.is_set()
+                                state.rerender_event.clear()
+                                last_loss = (win_loss_gpu / max(1, win_b)).item()
+                                last_rps = total_rays_done / max(time.perf_counter() - t_all0, 1e-6)
+                                eff_ep = args.epochs * (idx_c + (c_step / c_total_steps)) / len(train_chunks)
+                                push_render(
+                                    eff_ep,
+                                    global_step,
+                                    last_loss,
+                                    last_rps,
+                                    f"Training Chunk {idx_c + 1}/{len(train_chunks)} (Ep {epoch + 1}/{args.epochs})",
+                                    append_loss=(not is_manual),
+                                )
+                                win_loss_gpu.zero_()
+                                win_b = 0
+                                c.model.train()
+                        if restarted or state.stop_event.is_set():
                             break
                         last_loss = (ep_loss_gpu / max(1, ep_b)).item()
                     c.model.eval()
                     for p_param in c.model.parameters():
                         p_param.grad = None
                     del opt, sched, batcher
-                    if restarted:
+                    if restarted or state.stop_event.is_set():
                         break
                     last_rps = total_rays_done / max(time.perf_counter() - t_all0, 1e-6)
                     print(
-                        f"[Submap] Chunk [{idx_c + 1:02d}/{len(mgr.chunks):02d}] ({args.epochs} ep, {len(co):,} rays) - "
+                        f"[Submap] Chunk [{idx_c + 1:02d}/{len(train_chunks):02d}] (id={c.chunk_id}, {args.epochs} ep, {len(co):,} rays) - "
                         f"Loss: {last_loss:.5f} | {time.perf_counter() - c_t0:.2f}s",
                         flush=True,
                     )
                     push_render(
-                        args.epochs * (idx_c + 1) / len(mgr.chunks),
+                        args.epochs * (idx_c + 1) / len(train_chunks),
                         global_step,
                         last_loss,
                         last_rps,
-                        "Training",
+                        f"Training Chunk {idx_c + 1}/{len(train_chunks)} Done",
                     )
                 if restarted:
                     continue
@@ -4539,7 +5261,7 @@ def main() -> None:
         flush=True,
     )
 
-    if args.submap:
+    if args.submap_legacy:
         run_submap_live(
             args=args,
             device=device,
@@ -4553,6 +5275,22 @@ def main() -> None:
             train_sensor=train_sensor,
         )
         return
+
+    ray_submap_kfs: List[torch.Tensor] = []
+    if args.submap:
+        all_poses = load_trajectory_poses(data_dir, rays_o)
+        kf_centers_np: List[np.ndarray] = []
+        for T_p in all_poses:
+            c_np = T_p[:3, 3].cpu().numpy()
+            if not kf_centers_np or min(float(np.linalg.norm(c_np - prev)) for prev in kf_centers_np) >= float(args.submap_spawn_dist):
+                kf_centers_np.append(c_np)
+                ray_submap_kfs.append(T_p)
+        print(
+            f"[Ray-Submap] Spawned {len(ray_submap_kfs)} keyframe anchor(s) "
+            f"(spawn_dist={args.submap_spawn_dist:g}m, bound=±{args.submap_bound:g}m, "
+            f"hashmap=2^{args.submap_hashmap_log2}, blend={args.submap_blend:g}m)",
+            flush=True,
+        )
 
     dataloader = GPURayBatcher(
         rays_o=rays_o,
@@ -4618,16 +5356,50 @@ def main() -> None:
             "lambda_hash_l2": args.lambda_hash_l2,
             "reg_every": args.reg_every,
         }
+        decoder_state: Optional[Dict[str, Any]] = None
+        if args.load_decoder:
+            decoder_state = torch.load(args.load_decoder, map_location="cpu", weights_only=True)
+            print(f"Loaded pretrained decoder from {args.load_decoder}", flush=True)
+        use_coords_in_cdf = False if args.submap else (not bool(args.coord_free))
+        if decoder_state is not None and "use_coords_in_cdf" in decoder_state:
+            use_coords_in_cdf = bool(decoder_state["use_coords_in_cdf"])
+        hash_kwargs["use_coords_in_cdf"] = use_coords_in_cdf
+        if decoder_state is not None:
+            for dk in ("hidden_dim", "cdf_mlp_layers", "n_levels", "n_features", "cdf_mode", "density_act"):
+                if dk in decoder_state:
+                    hash_kwargs[dk] = decoder_state[dk]
         for k, v in optional_hash_args.items():
             if v is not None:
                 hash_kwargs[k] = v
+        if args.submap:
+            # Tiny placeholder table before swapping to KeyframeRoutedHashGrid
+            hash_kwargs["log2_hashmap_size"] = 12
         if args.joint_cdf:
             hash_kwargs["local_cdf"] = False
         if args.shared_shift_grid:
             hash_kwargs["separate_shift_grid"] = False
         if args.no_coarse_to_fine:
             hash_kwargs["coarse_to_fine"] = False
-        model: torch.nn.Module = HashSCKNetwork(**hash_kwargs).to(device)
+        model: torch.nn.Module = HashSCKNetwork(**hash_kwargs)
+        if args.submap and ray_submap_kfs:
+            local_max_res = int(args.max_resolution) if args.max_resolution is not None else 2048
+            model.hash_grid = KeyframeRoutedHashGrid(
+                kf_poses=ray_submap_kfs,
+                n_levels=model.hash_grid.n_levels,
+                n_features=model.hash_grid.n_features,
+                log2_hashmap_size=int(args.submap_hashmap_log2),
+                base_resolution=16,
+                max_resolution=local_max_res,
+                local_bound=float(args.submap_bound),
+                blend_width=float(args.submap_blend),
+            )
+        model = model.to(device)
+        if decoder_state is not None:
+            model.load_decoder_state(decoder_state, freeze=bool(args.freeze_decoder))
+        elif args.freeze_decoder:
+            model.freeze_decoder(True)
+        if args.freeze_decoder:
+            print("Decoder MLP is FROZEN (SHINE-style; training HashGrid(s) only).", flush=True)
         args.s_max = float(model.s_max)
         if model.knot_mode == "udf" and not args.udf_online:
             if device.type == "cuda":
@@ -4660,8 +5432,11 @@ def main() -> None:
         args.s_max = float(model.s_max)
 
     if args.compile:
-        print("Wrapping model & loss with torch.compile() (first step incurs one-time JIT compile)...", flush=True)
-        model = torch.compile(model)
+        if args.submap:
+            print("Wrapping loss with torch.compile() (skipping model compile for dynamic keyframe routing)...", flush=True)
+        else:
+            print("Wrapping model & loss with torch.compile() (first step incurs one-time JIT compile)...", flush=True)
+            model = torch.compile(model)
         hash_loss_fn = torch.compile(compute_hash_sck_loss)
         curv_loss_fn = compute_3d_curvature_loss
         sck_loss_fn = torch.compile(compute_sck_loss)
@@ -4741,7 +5516,13 @@ def main() -> None:
     buf_bytes = sum(b.numel() * b.element_size() for b in model.buffers())
     total_params = sum(p.numel() for p in model.parameters())
     model_mem_mb = (param_bytes + buf_bytes) / 1e6
-    model_mem_str = f"{model_mem_mb:.2f} MB ({total_params / 1e6:.2f}M params)"
+    # Compact fp16 storage footprint (fp16 weights + existing fp16 UDF buffers)
+    fp16_storage_mb = (total_params * 2 + buf_bytes) / 1e6
+    if args.submap and ray_submap_kfs:
+        frz_tag = " • 1 frozen MLP" if args.freeze_decoder else " • 1 shared MLP"
+        model_mem_str = f"{len(ray_submap_kfs)} KF{frz_tag} • {fp16_storage_mb:.1f} MB fp16 ({model_mem_mb:.1f} MB fp32)"
+    else:
+        model_mem_str = f"{fp16_storage_mb:.1f} MB fp16 / {model_mem_mb:.1f} MB fp32 ({total_params / 1e6:.2f}M params)"
 
     mesh_library: Dict[str, Any] = {}
     mesh_paths = sorted({
@@ -4762,9 +5543,10 @@ def main() -> None:
                 }
 
     scene_payload = {
-        "model": args.model,
+        "model": "ray-submap" if args.submap else args.model,
         "model_mem_mb": model_mem_mb,
         "model_mem_str": model_mem_str,
+        "raw_train_mem_str": compute_raw_training_storage_str(data_dir, hit_masks),
         "s_max": args.s_max,
         "render_pos": args.render_pos,
         "no_gt_scene": args.no_gt_scene,
@@ -4778,6 +5560,7 @@ def main() -> None:
         "clump_isolate": args.clump_isolate,
         "mask_unobserved": not args.no_mask_unobserved,
         "show_unobserved": args.show_unobserved,
+        "show_train_scans": args.show_train_scans,
         "mesh_res": args.mesh_res,
         "mesh_chunk_size": args.mesh_chunk_size,
         "mesh_ncx": mesh_ncx,
@@ -4786,7 +5569,16 @@ def main() -> None:
         "scene_objects": scene_cfg.get("scene_objects", []),
         "mesh_library": mesh_library,
     }
-    state = LiveServerState(scene_payload=scene_payload, args=args)
+    raw_scans_blob = build_raw_train_scans_blob(
+        data_dir=data_dir,
+        rays_o=rays_o,
+        rays_d=rays_d,
+        hit_ranges=hit_ranges,
+        hit_masks=hit_masks,
+        scene_cfg=scene_cfg,
+        keyframe_poses=(ray_submap_kfs if args.submap else None),
+    )
+    state = LiveServerState(scene_payload=scene_payload, args=args, raw_scans_blob=raw_scans_blob)
     server = start_http_server(state, args.host, args.port)
     url = f"http://{args.host}:{server.server_port}"
     print(f"\n>>> Live 3D Viewer running at: {url}  (Ctrl+C to stop) <<<\n", flush=True)
@@ -5337,6 +6129,13 @@ def main() -> None:
                 ckpt_path.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(orig.state_dict(), ckpt_path)
                 print(f"Saved model weights -> {ckpt_path}", flush=True)
+            if args.save_decoder and args.model == "hash":
+                orig = getattr(model, "_orig_mod", model)
+                dec_path = Path(args.save_decoder)
+                dec_path.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(orig.get_decoder_state(), dec_path)
+                dec_kb = dec_path.stat().st_size / 1024.0
+                print(f"Saved portable MLP decoder ({dec_kb:.1f} KB) -> {dec_path}", flush=True)
 
             if args.exit_on_finish:
                 break

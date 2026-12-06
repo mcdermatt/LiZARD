@@ -521,6 +521,129 @@ class HashGrid3D(nn.Module):
         return out.reshape(*orig_shape, self.out_dim)
 
 
+class KeyframeRoutedHashGrid(nn.Module):
+    """Drop-in replacement for HashGrid3D backed by N keyframe-anchored local HashGrid3D submaps.
+
+    Every 3D world query `x` is routed to its nearest keyframe(s), transformed into each
+    keyframe's local SE(3) frame `T_kf_from_world`, and looked up in that keyframe's local
+    `HashGrid3D`. Rigidly updating `T_world_from_kf[k]` on SLAM loop closure moves submap `k`
+    with zero retraining and zero cross-chunk ray duplication.
+    """
+
+    def __init__(
+        self,
+        kf_poses: List[torch.Tensor],
+        n_levels: int = 12,
+        n_features: int = 2,
+        log2_hashmap_size: int = 15,
+        base_resolution: int = 16,
+        max_resolution: int = 2048,
+        local_bound: float = 22.0,
+        blend_width: float = 0.0,
+        backend: str = "auto",
+    ):
+        super().__init__()
+        if not kf_poses:
+            raise ValueError("KeyframeRoutedHashGrid requires at least one keyframe pose.")
+        self.num_keyframes = len(kf_poses)
+        self.n_levels = int(n_levels)
+        self.n_features = int(n_features)
+        self.out_dim = self.n_levels * self.n_features
+        self.bound = float(local_bound)
+        self.blend_width = float(blend_width)
+        self.tables = None
+        self.tcnn_enc = None
+
+        T_stack = torch.stack([p.detach().float().cpu() for p in kf_poses], dim=0)  # (K, 4, 4)
+        self.register_buffer("T_world_from_kf", T_stack)
+        self.register_buffer("kf_centers", T_stack[:, :3, 3].contiguous())  # (K, 3)
+        R = T_stack[:, :3, :3]
+        t = T_stack[:, :3, 3]
+        R_inv = R.transpose(-1, -2).contiguous()  # (K, 3, 3)
+        t_inv = -torch.bmm(R_inv, t.unsqueeze(-1)).squeeze(-1).contiguous()  # (K, 3)
+        self.register_buffer("R_kf_from_w_T", R_inv.transpose(-1, -2).contiguous())  # == R
+        self.register_buffer("t_kf_from_w", t_inv)
+
+        self.grids = nn.ModuleList([
+            HashGrid3D(
+                n_levels=n_levels,
+                n_features=n_features,
+                log2_hashmap_size=log2_hashmap_size,
+                base_resolution=base_resolution,
+                max_resolution=max_resolution,
+                bound=local_bound,
+                backend=backend,
+            )
+            for _ in range(self.num_keyframes)
+        ])
+        self.backend = self.grids[0].backend
+
+    @torch.no_grad()
+    def update_keyframe_pose(self, kf_idx: int, T_world_from_kf_new: torch.Tensor) -> None:
+        """Rigidly updates keyframe `kf_idx`'s SE(3) pose (e.g., after SLAM loop closure)."""
+        T_new = T_world_from_kf_new.to(device=self.T_world_from_kf.device, dtype=torch.float32)
+        self.T_world_from_kf[kf_idx].copy_(T_new)
+        self.kf_centers[kf_idx].copy_(T_new[:3, 3])
+        R = T_new[:3, :3]
+        t = T_new[:3, 3]
+        R_inv = R.T
+        t_inv = -(R_inv @ t)
+        self.R_kf_from_w_T[kf_idx].copy_(R)
+        self.t_kf_from_w[kf_idx].copy_(t_inv)
+
+    def set_active_levels(self, active: float) -> None:
+        for g in self.grids:
+            g.set_active_levels(active)
+
+    def reset_parameters(self) -> None:
+        for g in self.grids:
+            g.reset_parameters()
+
+    def _to_local(self, x_flat: torch.Tensor, k: int) -> torch.Tensor:
+        return x_flat @ self.R_kf_from_w_T[k] + self.t_kf_from_w[k]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape[:-1]
+        x_flat = x.reshape(-1, 3)
+        M = x_flat.shape[0]
+        if M == 0:
+            return x_flat.new_empty((*orig_shape, self.out_dim))
+
+        dists = torch.cdist(x_flat.float(), self.kf_centers)  # (M, K)
+
+        if self.blend_width <= 0.0 or self.num_keyframes == 1:
+            owner = torch.argmin(dists, dim=-1)
+            out = x_flat.new_zeros((M, self.out_dim), dtype=torch.float32)
+            for k in range(self.num_keyframes):
+                idx = torch.nonzero(owner == k, as_tuple=False).squeeze(-1)
+                if idx.numel() == 0:
+                    continue
+                out[idx] = self.grids[k](self._to_local(x_flat[idx], k)).float()
+            return out.reshape(*orig_shape, self.out_dim)
+
+        top2_d, top2_k = torch.topk(dists, k=2, dim=-1, largest=False)
+        d1, d2 = top2_d[:, 0], top2_d[:, 1]
+        k1, k2 = top2_k[:, 0], top2_k[:, 1]
+        gap = d2 - d1
+        u = (gap / self.blend_width).clamp(0.0, 1.0)
+        w2 = 0.25 * (1.0 + torch.cos(math.pi * u))
+        w1 = 1.0 - w2
+        needs_blend = gap < self.blend_width
+
+        out = x_flat.new_zeros((M, self.out_dim), dtype=torch.float32)
+        for k in range(self.num_keyframes):
+            idx1 = torch.nonzero(k1 == k, as_tuple=False).squeeze(-1)
+            if idx1.numel() > 0:
+                h1 = self.grids[k](self._to_local(x_flat[idx1], k)).float()
+                out.index_add_(0, idx1, h1 * w1[idx1].unsqueeze(-1))
+            idx2 = torch.nonzero(needs_blend & (k2 == k), as_tuple=False).squeeze(-1)
+            if idx2.numel() > 0:
+                h2 = self.grids[k](self._to_local(x_flat[idx2], k)).float()
+                out.index_add_(0, idx2, h2 * w2[idx2].unsqueeze(-1))
+
+        return out.reshape(*orig_shape, self.out_dim)
+
+
 # ==============================================================================
 # 1b. Coarse Unsigned Distance Field (UDF) Grid & Multi-Band Knot Placer
 # ==============================================================================
@@ -636,7 +759,7 @@ if HAS_TRITON:
             iz = tl.minimum(tl.maximum(tl.floor((pz - oz_min) * inv_dz + 0.5).to(tl.int32), 0), nz_m1)
 
             flat = (ix.to(tl.int64) * ny64 + iy.to(tl.int64)) * nz64 + iz.to(tl.int64)
-            d = tl.load(udf_ptr + flat, mask=alive, other=1e6)
+            d = tl.load(udf_ptr + flat, mask=alive, other=500.0).to(tl.float32)
 
             hit_now = alive & (d <= band_radius)
             entering = hit_now & (~in_band)
@@ -839,11 +962,23 @@ class CoarseUDFGrid(nn.Module):
             (self.nz - 1) / sz,
         )
         self.register_buffer("inv_spacing", torch.tensor(self._inv_spacing, dtype=torch.float32))
-        self.register_buffer("hit_counts", torch.zeros((self.nx, self.ny, self.nz), dtype=torch.int32))
-        self.register_buffer("udf_grid", torch.full((self.nx, self.ny, self.nz), 1e6, dtype=torch.float32))
+        self.register_buffer("hit_counts", torch.empty((0,), dtype=torch.int32), persistent=False)
+        self.register_buffer("udf_grid", torch.full((self.nx, self.ny, self.nz), 500.0, dtype=torch.float16))
         self.register_buffer("has_data", torch.tensor(False, dtype=torch.bool))
         self.register_buffer("_is_act_mask", ((torch.arange(2 * self.max_bands + 1) & 1) == 1).unsqueeze(0))
         self._has_data: bool = False
+
+    def _ensure_hit_counts(self) -> torch.Tensor:
+        if self.hit_counts.numel() != self.nx * self.ny * self.nz:
+            self.hit_counts = torch.zeros(
+                (self.nx, self.ny, self.nz), dtype=torch.int32, device=self.udf_grid.device
+            )
+        return self.hit_counts
+
+    @torch.no_grad()
+    def release_hit_counts(self) -> None:
+        """Frees the temporary int32 hit_counts accumulator after static UDF construction."""
+        self.hit_counts = torch.empty((0,), dtype=torch.int32, device=self.udf_grid.device)
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
@@ -851,8 +986,9 @@ class CoarseUDFGrid(nn.Module):
 
     @torch.no_grad()
     def clear(self) -> None:
-        self.hit_counts.zero_()
-        self.udf_grid.fill_(1e6)
+        if self.hit_counts.numel() > 0:
+            self.hit_counts.zero_()
+        self.udf_grid.fill_(500.0)
         self.has_data.fill_(False)
         self._has_data = False
 
@@ -866,6 +1002,7 @@ class CoarseUDFGrid(nn.Module):
         rebuild: bool = False,
     ) -> None:
         """Accumulates 3D hit points into the coarse voxel grid (zero CPU-GPU sync)."""
+        hc = self._ensure_hit_counts()
         r = hit_range.view(-1)
         pts = ray_o + r.unsqueeze(-1) * ray_d  # (B, 3)
         ijk = torch.floor((pts - self.bbox_min_t) * self.inv_spacing + 0.5).long()
@@ -881,7 +1018,7 @@ class CoarseUDFGrid(nn.Module):
         flat = flat[valid]
         if flat.numel() > 0:
             ones = torch.ones_like(flat, dtype=torch.int32)
-            self.hit_counts.view(-1).scatter_add_(0, flat, ones)
+            hc.view(-1).scatter_add_(0, flat, ones)
             if rebuild:
                 self.rebuild_udf()
 
@@ -919,10 +1056,15 @@ class CoarseUDFGrid(nn.Module):
         Returns:
             Fraction of occupied voxels in [0, 1].
         """
+        if self.hit_counts.numel() != self.nx * self.ny * self.nz:
+            self.udf_grid.fill_(500.0)
+            self.has_data.fill_(False)
+            self._has_data = False
+            return 0.0
         occ = self.hit_counts >= self.min_hits
         occ_count = occ.sum()
         if not bool(occ_count.item() > 0):
-            self.udf_grid.fill_(1e6)
+            self.udf_grid.fill_(500.0)
             self.has_data.fill_(False)
             self._has_data = False
             return 0.0
@@ -933,7 +1075,7 @@ class CoarseUDFGrid(nn.Module):
         d2 = self._edt_1d_axis(d2, dz)
         d2 = self._edt_1d_axis(d2.permute(0, 2, 1), dy).permute(0, 2, 1)
         d2 = self._edt_1d_axis(d2.permute(1, 2, 0), dx).permute(2, 0, 1)
-        self.udf_grid.copy_(torch.sqrt(d2.clamp(min=0.0)))
+        self.udf_grid.copy_(torch.sqrt(d2.clamp(min=0.0)).clamp(max=500.0).to(self.udf_grid.dtype))
         self.has_data.fill_(True)
         self._has_data = True
         return float(occ_count.item()) / float(self.nx * self.ny * self.nz)
@@ -946,12 +1088,16 @@ class CoarseUDFGrid(nn.Module):
         hit_range: torch.Tensor,
         hit_mask: Optional[torch.Tensor] = None,
         clear_first: bool = True,
+        release_counts: bool = True,
     ) -> float:
         """One-shot GPU build of the coarse UDF from a full ray dataset."""
         if clear_first:
             self.clear()
         self.update_from_batch(ray_o, ray_d, hit_range, hit_mask, rebuild=False)
-        return self.rebuild_udf()
+        occ_frac = self.rebuild_udf()
+        if release_counts:
+            self.release_hit_counts()
+        return occ_frac
 
     @torch.no_grad()
     def get_occupied_world_points(self, radius: Optional[float] = None) -> torch.Tensor:
@@ -1001,7 +1147,7 @@ class CoarseUDFGrid(nn.Module):
             ix = ijk[:, 0].clamp(0, self.nx - 1)
             iy = ijk[:, 1].clamp(0, self.ny - 1)
             iz = ijk[:, 2].clamp(0, self.nz - 1)
-            d = self.udf_grid[ix, iy, iz]
+            d = self.udf_grid[ix, iy, iz].float()
 
             hit_now = alive & (d <= self.band_radius)
             entering = hit_now & (~in_band)
@@ -1286,6 +1432,7 @@ class HashSCKNetwork(nn.Module):
         cdf_mlp_layers: int = 1,              # [Speed, Fidelity] Hidden layers in cdf_mlp (1 = Instant-NGP fast & stable density head, 2 = deeper).
         local_cdf: bool = True,               # [Fidelity, Speed] True = 3D hash(x_mid) only -> best cross-ray consistency & novel views; False = adds ray_feat (+H inputs, slightly slower).
         use_viewdir: bool = False,            # [Fidelity] Appends unit ray_d (+3 dims) to cdf_mlp. Enable only for anisotropic/view-dependent returns; False preserves isotropic 3D consistency.
+        use_coords_in_cdf: bool = True,       # [Fidelity, SLAM] True = appends normalized x_mid (+3 dims) to cdf_mlp; False = strictly SE(3)-invariant hash-only decoder for shared/frozen cross-scene & loop-closure submaps.
         n_levels: int = 12,                   # [Fidelity, Speed, Hashmap] Multi-res grid scales (base -> max). 12 levels is L2-cache-friendly & 25% faster than 16.
         n_features: int = 2,                  # [Fidelity, Speed, Hashmap] Channels/entry; scales hashmap VRAM O(F). Note: fused Triton kernel requires n_features=2 (else falls back to slow PyTorch without tcnn).
         log2_hashmap_size: int = 18,          # [Fidelity, Hashmap] Entries/level T=2^P (18 -> 262,144). Top fidelity lever for fewer fine-level collisions at ~O(1) compute; doubles hashmap VRAM per +1 (~4x incl. Adam+grad).
@@ -1335,6 +1482,7 @@ class HashSCKNetwork(nn.Module):
         self.density_act = density_act
         self.local_cdf = True if knot_mode == "udf" else local_cdf
         self.use_viewdir = use_viewdir
+        self.use_coords_in_cdf = bool(use_coords_in_cdf)
         self.udf_active_frac = float(udf_active_frac)
         self.separate_shift_grid = bool(separate_shift_grid) and (knot_mode == "shift")
         self.coarse_to_fine = bool(coarse_to_fine)
@@ -1430,7 +1578,7 @@ class HashSCKNetwork(nn.Module):
             self.shift_head = nn.Linear(hidden_dim, 1)
 
         # 4. Compact CDF / Hazard Head evaluated at interval midpoints (what is there)
-        cdf_in_dim = hash_dim + 3  # hash(x_mid) + normalized x_mid
+        cdf_in_dim = hash_dim + (3 if self.use_coords_in_cdf else 0)  # hash(x_mid) (+ optional normalized x_mid)
         if use_viewdir:
             cdf_in_dim += 3
         if not self.local_cdf:
@@ -1466,7 +1614,10 @@ class HashSCKNetwork(nn.Module):
         hash_params = scene_hash_params + shift_hash_params
         mlp_params = sum(p.numel() for p in self.parameters()) - hash_params
         if self.udf_grid is not None:
-            udf_mb = (self.udf_grid.udf_grid.numel() * 4 + self.udf_grid.hit_counts.numel() * 4) / 1e6
+            udf_mb = (
+                self.udf_grid.udf_grid.numel() * self.udf_grid.udf_grid.element_size()
+                + self.udf_grid.hit_counts.numel() * self.udf_grid.hit_counts.element_size()
+            ) / 1e6
             print(
                 f"HashSCKNetwork [{self.hash_grid.backend} | knot_mode=udf] | "
                 f"MLP params: {mlp_params:,} | "
@@ -1522,8 +1673,62 @@ class HashSCKNetwork(nn.Module):
         with torch.no_grad():
             for module in self.modules():
                 if module is not self and hasattr(module, "reset_parameters"):
+                    own_params = list(module.parameters(recurse=False))
+                    if own_params and all(not p.requires_grad for p in own_params):
+                        continue  # Preserve frozen pretrained decoder weights
                     module.reset_parameters()
-            self._init_custom_biases()
+            if any(p.requires_grad for p in self.cdf_out.parameters()):
+                self._init_custom_biases()
+
+    def get_decoder_state(self) -> Dict[str, Any]:
+        """Returns a compact, portable state dict for the shared MLP decoder (cdf_mlp + cdf_out + ray_drop_head)."""
+        return {
+            "use_coords_in_cdf": self.use_coords_in_cdf,
+            "cdf_mode": self.cdf_mode,
+            "density_act": self.density_act,
+            "n_levels": self.hash_grid.n_levels,
+            "n_features": self.hash_grid.n_features,
+            "hidden_dim": self.cdf_out.in_features,
+            "cdf_mlp_layers": sum(1 for m in self.cdf_mlp if isinstance(m, nn.Linear)),
+            "cdf_mlp": {k: v.detach().cpu() for k, v in self.cdf_mlp.state_dict().items()},
+            "cdf_out": {k: v.detach().cpu() for k, v in self.cdf_out.state_dict().items()},
+            "ray_drop_head": {k: v.detach().cpu() for k, v in self.ray_drop_head.state_dict().items()},
+        }
+
+    def load_decoder_state(self, state: Dict[str, Any], freeze: bool = False) -> None:
+        """Loads pretrained decoder weights (cdf_mlp + cdf_out + ray_drop_head) and optionally freezes them."""
+        self.cdf_mlp.load_state_dict(state["cdf_mlp"])
+        self.cdf_out.load_state_dict(state["cdf_out"])
+        if "ray_drop_head" in state:
+            self.ray_drop_head.load_state_dict(state["ray_drop_head"])
+        if freeze:
+            self.freeze_decoder(True)
+
+    def freeze_decoder(self, freeze: bool = True) -> None:
+        """Freezes (or unfreezes) the shared MLP decoder modules so only hash grids train."""
+        req = not bool(freeze)
+        for mod in (self.cdf_mlp, self.cdf_out, self.ray_drop_head):
+            for p in mod.parameters():
+                p.requires_grad_(req)
+
+    def share_decoder_from(self, source: "HashSCKNetwork", freeze: bool = False) -> None:
+        """Points this model's decoder modules directly to `source`'s modules (true weight sharing across submaps)."""
+        self.cdf_mlp = source.cdf_mlp
+        self.cdf_out = source.cdf_out
+        self.ray_drop_head = source.ray_drop_head
+        if freeze:
+            self.freeze_decoder(True)
+
+    def trainable_mlp_parameters(self) -> List[nn.Parameter]:
+        """Returns trainable non-hash MLP parameters (empty when decoder is frozen)."""
+        scene_hash_ids = {id(p) for p in self.hash_grid.parameters()}
+        shift_hash_ids = (
+            {id(p) for p in self.shift_hash_grid.parameters()}
+            if self.shift_hash_grid is not None
+            else set()
+        )
+        all_hash_ids = scene_hash_ids | shift_hash_ids
+        return [p for p in self.parameters() if p.requires_grad and id(p) not in all_hash_ids]
 
     def parameter_groups(
         self,
@@ -1540,22 +1745,26 @@ class HashSCKNetwork(nn.Module):
             else set()
         )
         all_hash_ids = scene_hash_ids | shift_hash_ids
-        mlp_params = [p for p in self.parameters() if id(p) not in all_hash_ids]
+        mlp_params = [p for p in self.parameters() if p.requires_grad and id(p) not in all_hash_ids]
 
+        groups: List[Dict[str, Any]] = []
         if lr_shift_hash is not None and self.shift_hash_grid is not None:
-            scene_hash_params = [p for p in self.parameters() if id(p) in scene_hash_ids]
-            shift_hash_params = [p for p in self.parameters() if id(p) in shift_hash_ids]
-            return [
-                {"params": scene_hash_params, "lr": lr_hash, "weight_decay": 0.0},
-                {"params": shift_hash_params, "lr": lr_shift_hash, "weight_decay": 0.0},
-                {"params": mlp_params, "lr": lr_mlp, "weight_decay": weight_decay_mlp},
-            ]
+            scene_hash_params = [p for p in self.parameters() if p.requires_grad and id(p) in scene_hash_ids]
+            shift_hash_params = [p for p in self.parameters() if p.requires_grad and id(p) in shift_hash_ids]
+            if scene_hash_params:
+                groups.append({"params": scene_hash_params, "lr": lr_hash, "weight_decay": 0.0})
+            if shift_hash_params:
+                groups.append({"params": shift_hash_params, "lr": lr_shift_hash, "weight_decay": 0.0})
+            if mlp_params:
+                groups.append({"params": mlp_params, "lr": lr_mlp, "weight_decay": weight_decay_mlp})
+            return groups
 
-        hash_params = [p for p in self.parameters() if id(p) in all_hash_ids]
-        return [
-            {"params": hash_params, "lr": lr_hash, "weight_decay": 0.0},
-            {"params": mlp_params, "lr": lr_mlp, "weight_decay": weight_decay_mlp},
-        ]
+        hash_params = [p for p in self.parameters() if p.requires_grad and id(p) in all_hash_ids]
+        if hash_params:
+            groups.append({"params": hash_params, "lr": lr_hash, "weight_decay": 0.0})
+        if mlp_params:
+            groups.append({"params": mlp_params, "lr": lr_mlp, "weight_decay": weight_decay_mlp})
+        return groups
 
     def set_coarse_to_fine_progress(self, progress: float, start_levels: Optional[int] = None) -> float:
         """Updates progressive coarse-to-fine hash level mask in-place.
@@ -1581,6 +1790,19 @@ class HashSCKNetwork(nn.Module):
         Coarse levels (< ctf_start_levels) receive zero weight so broad surfaces stay
         untouched, while finer levels ramp linearly to 1.0 to suppress collision speckles.
         """
+        if isinstance(self.hash_grid, KeyframeRoutedHashGrid):
+            acc = torch.zeros((), device=self.fine_l2_weights.device, dtype=torch.float32)
+            cnt = 0
+            for g in self.hash_grid.grids:
+                if g.tables is not None:
+                    acc = acc + ((g.tables ** 2) * self.fine_l2_weights).mean()
+                    cnt += 1
+                elif g.tcnn_enc is not None:
+                    params = list(g.tcnn_enc.parameters())
+                    if params:
+                        acc = acc + sum((p ** 2).mean() for p in params) / len(params)
+                        cnt += 1
+            return acc / max(1, cnt)
         if self.hash_grid.tables is not None:
             return ((self.hash_grid.tables ** 2) * self.fine_l2_weights).mean()
         if self.hash_grid.tcnn_enc is not None:
@@ -1598,13 +1820,15 @@ class HashSCKNetwork(nn.Module):
         orig_shape = x.shape[:-1]
         p = x.reshape(-1, 3)
         h = self.hash_grid(p)
-        parts = [h, p / self.hash_grid.bound]
+        parts = [h]
+        if self.use_coords_in_cdf:
+            parts.append(p / self.hash_grid.bound)
         if self.use_viewdir:
             parts.append(torch.zeros_like(p))
         if not self.local_cdf:
             hidden_dim = self.ray_proj.out_features
             parts.append(torch.zeros((p.shape[0], hidden_dim), device=p.device, dtype=p.dtype))
-        feat = self.cdf_mlp(torch.cat(parts, dim=-1))
+        feat = self.cdf_mlp(parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1))
         raw = self.cdf_out(feat).squeeze(-1)
         if self.cdf_mode == "softmax":
             val = torch.sigmoid((raw.float() - 3.5) / 2.5)
@@ -1633,13 +1857,15 @@ class HashSCKNetwork(nn.Module):
             x_mid = x_mid + eps_j
         h_mid = self.hash_grid(x_mid)
 
-        cdf_parts = [h_mid, x_mid / self.hash_grid.bound]
+        cdf_parts = [h_mid]
+        if self.use_coords_in_cdf:
+            cdf_parts.append(x_mid / self.hash_grid.bound)
         if self.use_viewdir:
             cdf_parts.append(ray_d.unsqueeze(1).expand(-1, K - 1, -1))
         if not self.local_cdf and ray_feat is not None:
             cdf_parts.append(ray_feat.unsqueeze(1).expand(-1, K - 1, -1))
 
-        cdf_feat = self.cdf_mlp(torch.cat(cdf_parts, dim=-1))  # (B, K-1, H)
+        cdf_feat = self.cdf_mlp(cdf_parts[0] if len(cdf_parts) == 1 else torch.cat(cdf_parts, dim=-1))  # (B, K-1, H)
         raw_out = self.cdf_out(cdf_feat).squeeze(-1)  # (B, K-1)
 
         if self.cdf_mode == "softmax":
