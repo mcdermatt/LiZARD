@@ -19,11 +19,14 @@ Usage:
 """
 
 import argparse
+import dataclasses
 import inspect
 import json
 import logging
 import math
+import os
 import struct
+import sys
 import threading
 import time
 import urllib.parse
@@ -82,6 +85,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   #canvas-container { width: 100%; height: 100%; position: relative; }
   #hud {
     position: absolute; top: 14px; left: 14px; width: 310px;
+    max-height: calc(100vh - 28px); overflow-y: auto;
     background: rgba(15, 19, 27, 0.86); backdrop-filter: blur(10px);
     border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px;
     padding: 14px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
@@ -95,6 +99,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   }
   .badge.paused { background: rgba(210, 153, 34, 0.25); color: #e3b341; border-color: rgba(210, 153, 34, 0.45); }
   .badge.done { background: rgba(46, 160, 67, 0.25); color: #56d364; border-color: rgba(46, 160, 67, 0.45); }
+  .badge.loaded { background: rgba(163, 113, 247, 0.25); color: #d2a8ff; border-color: rgba(163, 113, 247, 0.45); }
   .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-bottom: 10px; }
   .stat { background: rgba(255, 255, 255, 0.04); padding: 6px 8px; border-radius: 6px; }
   .stat-label { font-size: 10px; color: #8b949e; text-transform: uppercase; letter-spacing: 0.4px; }
@@ -112,17 +117,28 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     cursor: pointer; transition: background 0.15s;
   }
   button:hover { background: rgba(255,255,255,0.15); }
+  button:disabled { opacity: 0.55; cursor: wait; }
   button.primary { background: rgba(56, 139, 253, 0.28); border-color: rgba(56, 139, 253, 0.5); color: #a5d6ff; }
   button.primary:hover { background: rgba(56, 139, 253, 0.42); }
+  button.success { background: rgba(46, 160, 67, 0.24); border-color: rgba(46, 160, 67, 0.48); color: #7ee787; }
+  button.success:hover { background: rgba(46, 160, 67, 0.38); }
   button.danger { background: rgba(248, 81, 73, 0.2); border-color: rgba(248, 81, 73, 0.4); color: #ffa198; }
   button.danger:hover { background: rgba(248, 81, 73, 0.35); }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .row label { color: #8b949e; font-size: 11px; }
-  select, input[type="range"] {
+  select, input[type="range"], input[type="text"] {
     background: rgba(255,255,255,0.08); color: #e6edf3; border: 1px solid rgba(255,255,255,0.14);
     border-radius: 5px; padding: 3px 6px; font-size: 11px;
   }
+  input[type="text"] { font-family: inherit; user-select: text; }
+  input[type="text"]:focus { outline: 1px solid #58a6ff; border-color: #58a6ff; }
   input[type="range"] { padding: 0; width: 120px; accent-color: #58a6ff; }
+  .map-status {
+    font-size: 10px; line-height: 1.35; padding: 5px 7px; border-radius: 5px;
+    background: rgba(255,255,255,0.05); color: #8b949e; word-break: break-word; user-select: text;
+  }
+  .map-status.ok { background: rgba(46, 160, 67, 0.16); color: #7ee787; border: 1px solid rgba(46, 160, 67, 0.32); }
+  .map-status.err { background: rgba(248, 81, 73, 0.16); color: #ffa198; border: 1px solid rgba(248, 81, 73, 0.35); }
   .footer-hint { margin-top: 8px; font-size: 10px; color: #6e7681; line-height: 1.4; }
   .cbar { height: 7px; border-radius: 4px; margin-top: 4px; background: linear-gradient(90deg, #0d0887, #6a00a8, #b12a90, #e16462, #fca636, #f0f921); }
   .cbar-labels { display: flex; justify-content: space-between; font-size: 9px; color: #8b949e; margin-top: 2px; }
@@ -165,6 +181,34 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <button id="btn-cam">Reset Cam</button>
       <button id="btn-chunks">Chunks: Off (B)</button>
     </div>
+    <div class="btn-row">
+      <button id="btn-save-map" class="success">Save Map</button>
+      <button id="btn-load-map">Load Map</button>
+    </div>
+    <div id="save-map-panel" style="display: none; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 6px; margin-top: 2px; flex-direction: column; gap: 6px;">
+      <div class="row">
+        <label for="inp-save-name">File</label>
+        <input id="inp-save-name" type="text" placeholder="my_map.pt" style="flex: 1; min-width: 0;" />
+      </div>
+      <div class="btn-row">
+        <button id="btn-save-confirm" class="success">Confirm Save</button>
+        <button id="btn-save-cancel">Cancel</button>
+      </div>
+    </div>
+    <div id="load-map-panel" style="display: none; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 6px; margin-top: 2px; flex-direction: column; gap: 6px;">
+      <div class="row">
+        <select id="sel-load-map" style="flex: 1; min-width: 0;"></select>
+        <button id="btn-refresh-maps" title="Refresh saved maps list" style="flex: 0 0 auto; padding: 4px 7px;">&#8635;</button>
+      </div>
+      <div class="row">
+        <input id="inp-load-path" type="text" placeholder="Or custom .pt path..." style="flex: 1; min-width: 0;" />
+      </div>
+      <div class="btn-row">
+        <button id="btn-load-confirm" class="primary">Load Selected</button>
+        <button id="btn-load-cancel">Cancel</button>
+      </div>
+    </div>
+    <div id="map-io-status" class="map-status" style="display: none;"></div>
     <div class="btn-row">
       <button id="btn-raw-scans" style="grid-column: span 2;">Train Scans &amp; Poses: Off (T)</button>
     </div>
@@ -1224,12 +1268,34 @@ function drawSparkline(history) {
   ctx.fillText(`min ${minV.toFixed(2)}`, 5, H - 4);
 }
 
-// Load scene geometry once from /api/scene
-async function loadScene() {
+let lastSceneVersion = 0;
+let lastDataDir = null;
+let sceneModelTag = 'hash';
+let lastEpochFloat = 0.0;
+
+function clearThreeGroup(group) {
+  while (group.children.length > 0) {
+    const ch = group.children[0];
+    group.remove(ch);
+    if (ch.geometry) ch.geometry.dispose();
+    if (ch.material) {
+      if (Array.isArray(ch.material)) ch.material.forEach(m => m.dispose());
+      else ch.material.dispose();
+    }
+  }
+}
+
+// Load scene geometry from /api/scene (supports hot-reload when switching maps)
+async function loadScene(isReload = false) {
   try {
-    const resp = await fetch('/api/scene');
+    const resp = await fetch('/api/scene', { cache: 'no-store' });
     const data = await resp.json();
-    if (data.render_pos) {
+    const dataDirChanged = isReload && data.data_dir && lastDataDir && (data.data_dir !== lastDataDir);
+    if (data.scene_version !== undefined) lastSceneVersion = Number(data.scene_version);
+    if (data.data_dir) lastDataDir = data.data_dir;
+    if (data.model) sceneModelTag = String(data.model);
+
+    if (data.render_pos && (!isReload || dataDirChanged)) {
       sensorZ = Number(data.render_pos[2]);
       sensorMarker.position.set(data.render_pos[0], data.render_pos[1], sensorZ);
       sensorLight.position.copy(sensorMarker.position);
@@ -1239,9 +1305,7 @@ async function loadScene() {
     }
     if (Array.isArray(data.mesh_chunks) && data.mesh_chunks.length > 0) {
       chunkBoxEntries = [];
-      while (chunkBoundsGroup.children.length > 0) {
-        chunkBoundsGroup.remove(chunkBoundsGroup.children[0]);
-      }
+      clearThreeGroup(chunkBoundsGroup);
       for (const ch of data.mesh_chunks) {
         const bmin = ch.bbox_min;
         const bmax = ch.bbox_max;
@@ -1261,7 +1325,7 @@ async function loadScene() {
         chunkBoundsGroup.add(line);
         chunkBoxEntries.push({ cx: ch.cx, cy: ch.cy, bbox_min: bmin, bbox_max: bmax, line, mat });
       }
-      showChunkBounds = (chunkBoxEntries.length > 1);
+      if (!isReload) showChunkBounds = (chunkBoxEntries.length > 1);
       highlightOccupiedChunk();
       updateChunksButton();
     }
@@ -1270,53 +1334,71 @@ async function loadScene() {
     if (data.model_mem_str) document.getElementById('st-mem').textContent = data.model_mem_str;
     else if (data.model_mem_mb !== undefined) document.getElementById('st-mem').textContent = `${data.model_mem_mb.toFixed(2)} MB`;
     if (data.raw_train_mem_str) document.getElementById('st-raw-mem').textContent = data.raw_train_mem_str;
-    if (data.no_gt_scene) gtMode = 'off';
-    else if (data.gt_style) gtMode = data.gt_style;
-    if (data.point_style) {
-      geomMode = data.point_style;
-      document.getElementById('sel-geom').value = geomMode;
-    }
-    if (data.mesh_iso !== undefined) {
-      document.getElementById('rng-iso').value = data.mesh_iso;
-      document.getElementById('lbl-iso').textContent = Number(data.mesh_iso).toFixed(2);
-    }
-    if (data.clump_isolate !== undefined) {
-      document.getElementById('rng-iso-clump').value = data.clump_isolate;
-      document.getElementById('lbl-clump').textContent = Number(data.clump_isolate).toFixed(2);
-    }
-    if (data.mesh_res !== undefined) {
-      document.getElementById('sel-mres').value = String(data.mesh_res);
-    }
-    if (data.mask_unobserved !== undefined) {
-      document.getElementById('chk-mask-unobs').checked = Boolean(data.mask_unobserved);
-    }
-    if (data.show_unobserved !== undefined) {
-      showUnobs = Boolean(data.show_unobserved);
-      updateUnobsButton();
-    }
-    if (data.show_train_scans) {
-      showRawData = true;
-      updateRawScansUI();
-      ensureRawScansLoaded();
+
+    if (!isReload) {
+      if (data.no_gt_scene) gtMode = 'off';
+      else if (data.gt_style) gtMode = data.gt_style;
+      if (data.point_style) {
+        geomMode = data.point_style;
+        document.getElementById('sel-geom').value = geomMode;
+      }
+      if (data.mesh_iso !== undefined) {
+        document.getElementById('rng-iso').value = data.mesh_iso;
+        document.getElementById('lbl-iso').textContent = Number(data.mesh_iso).toFixed(2);
+      }
+      if (data.clump_isolate !== undefined) {
+        document.getElementById('rng-iso-clump').value = data.clump_isolate;
+        document.getElementById('lbl-clump').textContent = Number(data.clump_isolate).toFixed(2);
+      }
+      if (data.mesh_res !== undefined) {
+        document.getElementById('sel-mres').value = String(data.mesh_res);
+      }
+      if (data.mask_unobserved !== undefined) {
+        document.getElementById('chk-mask-unobs').checked = Boolean(data.mask_unobserved);
+      }
+      if (data.show_unobserved !== undefined) {
+        showUnobs = Boolean(data.show_unobserved);
+        updateUnobsButton();
+      }
+      if (data.show_train_scans) {
+        showRawData = true;
+        updateRawScansUI();
+        ensureRawScansLoaded();
+      }
+      if (data.color_by) {
+        colorMode = data.color_by === 'probability' ? 'prob' : data.color_by;
+        document.getElementById('sel-color').value = colorMode;
+      }
+      if (data.render_elev_min !== undefined) {
+        document.getElementById('rng-emin').value = data.render_elev_min;
+        document.getElementById('lbl-emin').textContent = Math.round(data.render_elev_min);
+      }
+      if (data.render_elev_max !== undefined) {
+        document.getElementById('rng-emax').value = data.render_elev_max;
+        document.getElementById('lbl-emax').textContent = Math.round(data.render_elev_max);
+      }
+      if (data.render_channels !== undefined) {
+        document.getElementById('rng-ch').value = data.render_channels;
+        document.getElementById('lbl-ch').textContent = data.render_channels;
+      }
+    } else {
+      // Force fresh mesh, unobserved overlay, and raw training scans for the newly loaded map
+      lastMeshVersion = -1;
+      lastUnobsVersion = -1;
+      rawDataLoaded = false;
+      rawMeta = null;
+      clearThreeGroup(rawScansGroup);
+      clearThreeGroup(rawPosesGroup);
+      rawPointsObj = null;
+      if (showRawData) {
+        ensureRawScansLoaded();
+      }
     }
     syncMeshControlsUI();
-    if (data.color_by) {
-      colorMode = data.color_by === 'probability' ? 'prob' : data.color_by;
-      document.getElementById('sel-color').value = colorMode;
-    }
-    if (data.render_elev_min !== undefined) {
-      document.getElementById('rng-emin').value = data.render_elev_min;
-      document.getElementById('lbl-emin').textContent = Math.round(data.render_elev_min);
-    }
-    if (data.render_elev_max !== undefined) {
-      document.getElementById('rng-emax').value = data.render_elev_max;
-      document.getElementById('lbl-emax').textContent = Math.round(data.render_elev_max);
-    }
-    if (data.render_channels !== undefined) {
-      document.getElementById('rng-ch').value = data.render_channels;
-      document.getElementById('lbl-ch').textContent = data.render_channels;
-    }
     applyGtMode();
+
+    clearThreeGroup(gtFillGroup);
+    clearThreeGroup(gtWireGroup);
 
     const meshLib = data.mesh_library || {};
     const meshGeomCache = {};
@@ -1475,7 +1557,11 @@ async function pollFrame() {
       const localProbs = new Float32Array(buf, offset + n * 32, n);
 
       lastVersion = meta.version;
+      lastEpochFloat = Number(meta.epoch_float || 0);
       currentSMax = meta.s_max || currentSMax;
+      if (meta.scene_version && lastSceneVersion > 0 && Number(meta.scene_version) !== lastSceneVersion) {
+        loadScene(true);
+      }
       lastPts = pts;
       lastNorms = norms;
       lastRanges = rngs;
@@ -1493,6 +1579,7 @@ async function pollFrame() {
       const badge = document.getElementById('status-badge');
       badge.className = 'badge';
       if (meta.paused) { badge.textContent = 'Paused'; badge.classList.add('paused'); }
+      else if ((meta.status || '').startsWith('Loaded')) { badge.textContent = meta.status; badge.classList.add('loaded'); }
       else if ((meta.status || '').startsWith('Complete')) { badge.textContent = 'Complete'; badge.classList.add('done'); }
       else { badge.textContent = meta.status || 'Training'; }
 
@@ -1708,6 +1795,169 @@ function toggleChunkBounds() {
   updateChunksButton();
 }
 document.getElementById('btn-chunks').addEventListener('click', toggleChunkBounds);
+
+// --- Save / Load Learned Map UI ---
+const saveMapPanel = document.getElementById('save-map-panel');
+const loadMapPanel = document.getElementById('load-map-panel');
+const mapIoStatus = document.getElementById('map-io-status');
+let mapStatusTimer = null;
+
+function setMapStatus(msg, kind = '') {
+  clearTimeout(mapStatusTimer);
+  if (!msg) {
+    mapIoStatus.style.display = 'none';
+    return;
+  }
+  mapIoStatus.textContent = msg;
+  mapIoStatus.className = 'map-status' + (kind ? ` ${kind}` : '');
+  mapIoStatus.style.display = 'block';
+  if (kind === 'ok') {
+    mapStatusTimer = setTimeout(() => { mapIoStatus.style.display = 'none'; }, 9000);
+  }
+}
+
+function defaultSaveFilename() {
+  const ds = (lastDataDir || 'map').replace(/\/+$/, '').split('/').pop() || 'map';
+  const tag = (sceneModelTag || 'hash').replace(/[^a-z0-9_-]/gi, '_');
+  const ep = Math.max(0, Math.round(lastEpochFloat * 10) / 10);
+  const epStr = Number.isInteger(ep) ? `${ep}` : `${ep.toFixed(1).replace('.', 'p')}`;
+  return `${ds}_${tag}_ep${epStr}.pt`;
+}
+
+async function refreshSavedMapsList() {
+  const sel = document.getElementById('sel-load-map');
+  sel.innerHTML = '<option value="">Loading...</option>';
+  try {
+    const resp = await fetch('/api/maps', { cache: 'no-store' });
+    const data = await resp.json();
+    const maps = Array.isArray(data.maps) ? data.maps : [];
+    sel.innerHTML = '';
+    if (maps.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = `(No maps in ${data.maps_dir || 'saved_maps'}/)`;
+      sel.appendChild(opt);
+    } else {
+      for (const m of maps) {
+        const opt = document.createElement('option');
+        opt.value = m.path;
+        opt.textContent = `${m.name} (${m.size_mb.toFixed(1)} MB)`;
+        opt.title = `${m.path} • ${m.mtime}`;
+        sel.appendChild(opt);
+      }
+    }
+  } catch (e) {
+    sel.innerHTML = '<option value="">Failed to list maps</option>';
+  }
+}
+
+document.getElementById('btn-save-map').addEventListener('click', () => {
+  const opening = saveMapPanel.style.display === 'none';
+  loadMapPanel.style.display = 'none';
+  saveMapPanel.style.display = opening ? 'flex' : 'none';
+  if (opening) {
+    const inp = document.getElementById('inp-save-name');
+    inp.value = defaultSaveFilename();
+    inp.focus();
+    inp.select();
+  }
+});
+
+document.getElementById('btn-save-cancel').addEventListener('click', () => {
+  saveMapPanel.style.display = 'none';
+});
+
+async function submitSaveMap() {
+  const inp = document.getElementById('inp-save-name');
+  const btn = document.getElementById('btn-save-confirm');
+  const name = (inp.value || '').trim() || defaultSaveFilename();
+  btn.disabled = true;
+  btn.textContent = 'Saving...';
+  setMapStatus(`Saving ${name}...`);
+  try {
+    const resp = await fetch('/api/save_map', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    const data = await resp.json();
+    if (resp.ok && data.ok) {
+      setMapStatus(`Saved ${data.path} (${data.size_mb.toFixed(1)} MB)`, 'ok');
+      saveMapPanel.style.display = 'none';
+      if (loadMapPanel.style.display !== 'none') refreshSavedMapsList();
+    } else {
+      setMapStatus(`Save failed: ${data.error || resp.statusText}`, 'err');
+    }
+  } catch (e) {
+    setMapStatus(`Save failed: ${e}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Confirm Save';
+  }
+}
+
+document.getElementById('btn-save-confirm').addEventListener('click', submitSaveMap);
+document.getElementById('inp-save-name').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); submitSaveMap(); }
+  else if (e.key === 'Escape') { saveMapPanel.style.display = 'none'; }
+});
+
+document.getElementById('btn-load-map').addEventListener('click', () => {
+  const opening = loadMapPanel.style.display === 'none';
+  saveMapPanel.style.display = 'none';
+  loadMapPanel.style.display = opening ? 'flex' : 'none';
+  if (opening) {
+    refreshSavedMapsList();
+  }
+});
+
+document.getElementById('btn-load-cancel').addEventListener('click', () => {
+  loadMapPanel.style.display = 'none';
+});
+
+document.getElementById('btn-refresh-maps').addEventListener('click', refreshSavedMapsList);
+
+async function submitLoadMap() {
+  const customPath = (document.getElementById('inp-load-path').value || '').trim();
+  const selPath = document.getElementById('sel-load-map').value || '';
+  const path = customPath || selPath;
+  if (!path) {
+    setMapStatus('Select a saved map or enter a .pt path first.', 'err');
+    return;
+  }
+  const btn = document.getElementById('btn-load-confirm');
+  btn.disabled = true;
+  btn.textContent = 'Loading...';
+  setMapStatus(`Loading ${path}...`);
+  try {
+    const resp = await fetch('/api/load_map', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path }),
+    });
+    const data = await resp.json();
+    if (resp.ok && data.ok) {
+      const epStr = Number.isFinite(data.epoch_float) ? ` (ep ${data.epoch_float.toFixed(1)})` : '';
+      setMapStatus(`Loaded ${data.name || path}${epStr}`, 'ok');
+      loadMapPanel.style.display = 'none';
+      document.getElementById('inp-load-path').value = '';
+    } else {
+      setMapStatus(`Load failed: ${data.error || resp.statusText}`, 'err');
+    }
+  } catch (e) {
+    setMapStatus(`Load failed: ${e}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Load Selected';
+  }
+}
+
+document.getElementById('btn-load-confirm').addEventListener('click', submitLoadMap);
+document.getElementById('inp-load-path').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); submitLoadMap(); }
+  else if (e.key === 'Escape') { loadMapPanel.style.display = 'none'; }
+});
+
 document.getElementById('btn-raw-scans').addEventListener('click', toggleRawScans);
 document.getElementById('chk-raw-pts').addEventListener('change', updateRawScansUI);
 document.getElementById('chk-raw-poses').addEventListener('change', updateRawScansUI);
@@ -2327,6 +2577,14 @@ def compute_scene_bbox(
     """Computes a tight 3D bounding box for Marching Cubes from scene_config.json."""
     objs = scene_cfg.get("scene_objects", [])
     if not objs:
+        wb_min = scene_cfg.get("world_bbox_min")
+        wb_max = scene_cfg.get("world_bbox_max")
+        if wb_min is not None and wb_max is not None and len(wb_min) == 3 and len(wb_max) == 3:
+            pad = 0.5
+            return (
+                (float(wb_min[0]) - pad, float(wb_min[1]) - pad, float(wb_min[2]) - pad),
+                (float(wb_max[0]) + pad, float(wb_max[1]) + pad, float(wb_max[2]) + pad),
+            )
         return (-s_max, -s_max, -0.4), (s_max, s_max, 3.6)
 
     lo = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
@@ -2448,6 +2706,74 @@ def spiral_chunk_order(ncx: int, ncy: int, start_cx: int, start_cy: int) -> List
                     if len(order) >= total:
                         return order
         step_len += 1
+    return order
+
+
+def keyframe_then_spiral_chunk_order(
+    ncx: int,
+    ncy: int,
+    bbox_min: Tuple[float, float, float],
+    bbox_max: Tuple[float, float, float],
+    keyframe_positions: Optional[List[Tuple[float, float]]],
+    fallback_pos: Optional[List[float]] = None,
+) -> List[Tuple[int, int]]:
+    """Orders Marching Cubes chunks by keyframe trajectory first, then spirals outward.
+
+    1. Visits every unique (cx, cy) chunk containing a keyframe in keyframe order
+       (KF 0 -> KF 1 -> ...), so scenes whose keyframes do not start at (0, 0, 0)
+       immediately reconstruct along the traversed map.
+    2. Expands outward ring-by-ring from the keyframe chunks (breaking ties using an
+       outward spiral anchored at the first keyframe) until all chunks are covered.
+    3. Falls back to `spiral_chunk_order` around `fallback_pos` if no keyframes exist.
+    """
+    gx0, gy0, _ = bbox_min
+    gx1, gy1, _ = bbox_max
+    csx = max(gx1 - gx0, 1e-3) / max(1, ncx)
+    csy = max(gy1 - gy0, 1e-3) / max(1, ncy)
+
+    def _xy_to_chunk(x: float, y: float) -> Tuple[int, int]:
+        cx = max(0, min(ncx - 1, int(math.floor((float(x) - gx0) / csx))))
+        cy = max(0, min(ncy - 1, int(math.floor((float(y) - gy0) / csy))))
+        return (cx, cy)
+
+    if not keyframe_positions:
+        if fallback_pos is not None:
+            scx, scy = _xy_to_chunk(fallback_pos[0], fallback_pos[1])
+        else:
+            scx, scy = ncx // 2, ncy // 2
+        return spiral_chunk_order(ncx, ncy, scx, scy)
+
+    # Phase 1: unique chunks occupied by keyframes, in keyframe order
+    order: List[Tuple[int, int]] = []
+    seen: set[Tuple[int, int]] = set()
+    for kx, ky in keyframe_positions:
+        cell = _xy_to_chunk(kx, ky)
+        if cell not in seen:
+            seen.add(cell)
+            order.append(cell)
+
+    total = ncx * ncy
+    if len(order) >= total:
+        return order
+
+    # Phase 2: spiral outward from the keyframe chunks (Chebyshev ring distance to
+    # nearest keyframe chunk, tie-broken by spiral order from KF 0)
+    kf0_cx, kf0_cy = order[0]
+    spiral_from_kf0 = spiral_chunk_order(ncx, ncy, kf0_cx, kf0_cy)
+    spiral_rank = {cell: idx for idx, cell in enumerate(spiral_from_kf0)}
+    kf_cells = list(order)
+
+    remaining: List[Tuple[int, int, Tuple[int, int]]] = []
+    for cx in range(ncx):
+        for cy in range(ncy):
+            cell = (cx, cy)
+            if cell in seen:
+                continue
+            ring_dist = min(max(abs(cx - kcx), abs(cy - kcy)) for kcx, kcy in kf_cells)
+            remaining.append((ring_dist, spiral_rank[cell], cell))
+
+    remaining.sort(key=lambda item: (item[0], item[1]))
+    order.extend(cell for _, _, cell in remaining)
     return order
 
 
@@ -3614,6 +3940,304 @@ class OnlineVisibilityGrid:
 
 
 # ==============================================================================
+# 2b. Learned Map Serialization & Reconstruction Helpers
+# ==============================================================================
+
+LEARNED_MAP_FORMAT = "lizard_learned_map_v1"
+
+
+def extract_model_config(
+    orig_model: torch.nn.Module,
+) -> Tuple[str, Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Extracts architecture metadata needed to rebuild `orig_model` without CLI flags."""
+    if isinstance(orig_model, HashSCKNetwork):
+        is_ray_submap = isinstance(orig_model.hash_grid, KeyframeRoutedHashGrid)
+        mode = "ray-submap" if is_ray_submap else "hash"
+        cfg: Dict[str, Any] = {
+            "num_knots": int(orig_model.num_knots),
+            "s_min": float(orig_model.s_min),
+            "s_max": float(orig_model.s_max),
+            "hidden_dim": int(orig_model.cdf_out.in_features),
+            "cdf_mlp_layers": int(sum(1 for m in orig_model.cdf_mlp if isinstance(m, torch.nn.Linear))),
+            "num_rounds": int(orig_model.num_rounds),
+            "max_displacement": float(orig_model.max_displacement),
+            "cdf_mode": str(orig_model.cdf_mode),
+            "density_act": str(orig_model.density_act),
+            "local_cdf": bool(orig_model.local_cdf),
+            "use_viewdir": bool(orig_model.use_viewdir),
+            "use_coords_in_cdf": bool(orig_model.use_coords_in_cdf),
+            "n_levels": int(orig_model.hash_grid.n_levels),
+            "n_features": int(orig_model.hash_grid.n_features),
+            "knot_mode": str(orig_model.knot_mode),
+            "udf_active_frac": float(orig_model.udf_active_frac),
+            "separate_shift_grid": bool(orig_model.separate_shift_grid),
+            "coarse_to_fine": bool(orig_model.coarse_to_fine),
+            "ctf_start_levels": int(orig_model.ctf_start_levels),
+            "ctf_end_frac": float(orig_model.ctf_end_frac),
+            "lambda_curv": float(orig_model.lambda_curv),
+            "curv_samples": int(orig_model.curv_samples),
+            "curv_eps_start": float(orig_model.curv_eps_start),
+            "curv_eps_end": float(orig_model.curv_eps_end),
+            "lambda_hash_l2": float(orig_model.lambda_hash_l2),
+            "reg_every": int(orig_model.reg_every),
+            "perp_jitter": float(orig_model.perp_jitter),
+        }
+        submap_grid_cfg: Optional[Dict[str, Any]] = None
+        if is_ray_submap:
+            g0 = orig_model.hash_grid.grids[0]
+            cfg["log2_hashmap_size"] = 12
+            cfg["base_resolution"] = int(g0.base_resolution)
+            cfg["max_resolution"] = int(g0.max_resolution)
+            cfg["scene_bound"] = float(orig_model.hash_grid.bound)
+            submap_grid_cfg = {
+                "kf_poses": orig_model.hash_grid.T_world_from_kf.detach().cpu(),
+                "n_levels": int(orig_model.hash_grid.n_levels),
+                "n_features": int(orig_model.hash_grid.n_features),
+                "log2_hashmap_size": int(g0.log2_hashmap_size),
+                "base_resolution": int(g0.base_resolution),
+                "max_resolution": int(g0.max_resolution),
+                "local_bound": float(orig_model.hash_grid.bound),
+                "blend_width": float(orig_model.hash_grid.blend_width),
+            }
+        else:
+            cfg["log2_hashmap_size"] = int(orig_model.hash_grid.log2_hashmap_size)
+            cfg["base_resolution"] = int(orig_model.hash_grid.base_resolution)
+            cfg["max_resolution"] = int(orig_model.hash_grid.max_resolution)
+            cfg["scene_bound"] = float(orig_model.hash_grid.bound)
+            if getattr(orig_model.hash_grid, "anisotropic", False):
+                lo = orig_model.hash_grid._norm_min.detach().cpu().tolist()
+                inv = orig_model.hash_grid._norm_inv_span.detach().cpu().tolist()
+                cfg["hash_bbox_min"] = [float(v) for v in lo]
+                cfg["hash_bbox_max"] = [float(lo[i] + 1.0 / max(inv[i], 1e-8)) for i in range(3)]
+        if orig_model.udf_grid is not None:
+            ug = orig_model.udf_grid
+            cfg["udf_bbox_min"] = [float(v) for v in ug.bbox_min]
+            cfg["udf_bbox_max"] = [float(v) for v in ug.bbox_max]
+            cfg["udf_grid_res"] = int(max(ug.nx, ug.ny, ug.nz))
+            cfg["udf_band_radius"] = float(ug.band_radius)
+            cfg["udf_max_bands"] = int(ug.max_bands)
+            cfg["udf_min_hits"] = int(ug.min_hits)
+        if orig_model.shift_hash_grid is not None:
+            sg = orig_model.shift_hash_grid
+            cfg["shift_n_levels"] = int(sg.n_levels)
+            cfg["shift_log2_hashmap_size"] = int(sg.log2_hashmap_size)
+            cfg["shift_base_resolution"] = int(sg.base_resolution)
+            cfg["shift_max_resolution"] = int(sg.max_resolution)
+        if orig_model.shift_blocks is not None:
+            cfg["num_hidden_blocks"] = int(len(orig_model.shift_blocks))
+        return mode, cfg, submap_grid_cfg
+
+    # Fourier DeeperSCKNetwork
+    cfg = {
+        "num_knots": int(orig_model.num_knots),
+        "s_min": float(orig_model.s_min),
+        "s_max": float(orig_model.s_max),
+        "hidden_dim": int(orig_model.out_head.in_features),
+        "num_hidden_blocks": int(len(orig_model.res_blocks)),
+        "num_rounds": int(orig_model.num_rounds),
+        "max_displacement": float(orig_model.max_displacement),
+        "cdf_mode": str(orig_model.cdf_mode),
+    }
+    return "fourier", cfg, None
+
+
+def build_model_from_map_bundle(
+    bundle: Dict[str, Any],
+    device: torch.device,
+) -> Tuple[torch.nn.Module, List[torch.Tensor]]:
+    """Reconstructs a HashSCKNetwork (global or ray-submap) or DeeperSCKNetwork from a saved bundle."""
+    mode = str(bundle.get("mode", "hash"))
+    raw_cfg = dict(bundle.get("model_config", {}))
+    ray_submap_kfs: List[torch.Tensor] = []
+
+    if mode in ("hash", "ray-submap"):
+        sig_params = set(inspect.signature(HashSCKNetwork.__init__).parameters.keys()) - {"self"}
+        kwargs: Dict[str, Any] = {}
+        for k, v in raw_cfg.items():
+            if k not in sig_params or v is None:
+                continue
+            if k in ("udf_bbox_min", "udf_bbox_max", "hash_bbox_min", "hash_bbox_max"):
+                kwargs[k] = tuple(float(x) for x in v)
+            else:
+                kwargs[k] = v
+        model: torch.nn.Module = HashSCKNetwork(**kwargs)
+        sub_cfg = bundle.get("submap_grid_config")
+        if mode == "ray-submap" and sub_cfg is not None:
+            kf_t = sub_cfg["kf_poses"]
+            if isinstance(kf_t, torch.Tensor):
+                ray_submap_kfs = [kf_t[i].detach().float().cpu() for i in range(kf_t.shape[0])]
+            else:
+                ray_submap_kfs = [torch.tensor(p, dtype=torch.float32) for p in kf_t]
+            model.hash_grid = KeyframeRoutedHashGrid(
+                kf_poses=ray_submap_kfs,
+                n_levels=int(sub_cfg["n_levels"]),
+                n_features=int(sub_cfg["n_features"]),
+                log2_hashmap_size=int(sub_cfg["log2_hashmap_size"]),
+                base_resolution=int(sub_cfg.get("base_resolution", 16)),
+                max_resolution=int(sub_cfg["max_resolution"]),
+                local_bound=float(sub_cfg["local_bound"]),
+                blend_width=float(sub_cfg.get("blend_width", 0.0)),
+            )
+        model.load_state_dict(bundle["model_state_dict"])
+        if bundle.get("freeze_decoder"):
+            model.freeze_decoder(True)
+        model = model.to(device)
+        model.eval()
+        return model, ray_submap_kfs
+
+    if mode == "fourier":
+        sig_params = set(inspect.signature(DeeperSCKNetwork.__init__).parameters.keys()) - {"self"}
+        kwargs = {k: v for k, v in raw_cfg.items() if k in sig_params and v is not None}
+        model = DeeperSCKNetwork(**kwargs)
+        model.load_state_dict(bundle["model_state_dict"])
+        model = model.to(device)
+        model.eval()
+        return model, ray_submap_kfs
+
+    raise ValueError(f"Unsupported learned map mode: {mode!r}")
+
+
+def serialize_vis_grid(vis_grid: OnlineVisibilityGrid) -> Dict[str, Any]:
+    """Serializes OnlineVisibilityGrid into a compact CPU dict (~0.9 MB for 96^3)."""
+    x0, y0, z0 = vis_grid.origin
+    x1 = x0 + vis_grid.spacing[0] * max(1, vis_grid.nx - 1)
+    y1 = y0 + vis_grid.spacing[1] * max(1, vis_grid.ny - 1)
+    z1 = z0 + vis_grid.spacing[2] * max(1, vis_grid.nz - 1)
+    return {
+        "bbox_min": [float(x0), float(y0), float(z0)],
+        "bbox_max": [float(x1), float(y1), float(z1)],
+        "grid_res": int(max(vis_grid.nx, vis_grid.ny, vis_grid.nz)),
+        "s_min": float(vis_grid.s_min),
+        "s_max": float(vis_grid.s_max),
+        "grid": vis_grid.grid.detach().cpu().clone(),
+    }
+
+
+def restore_vis_grid(
+    vis_data: Optional[Dict[str, Any]],
+    fallback_bbox_min: Tuple[float, float, float],
+    fallback_bbox_max: Tuple[float, float, float],
+    fallback_s_max: float,
+    device: torch.device,
+) -> OnlineVisibilityGrid:
+    """Rebuilds OnlineVisibilityGrid from saved map metadata (or creates an empty one)."""
+    if vis_data and isinstance(vis_data, dict):
+        bmin = tuple(float(v) for v in vis_data.get("bbox_min", fallback_bbox_min))
+        bmax = tuple(float(v) for v in vis_data.get("bbox_max", fallback_bbox_max))
+        gres = int(vis_data.get("grid_res", 96))
+        s_min = float(vis_data.get("s_min", 0.1))
+        s_max = float(vis_data.get("s_max", fallback_s_max))
+        vg = OnlineVisibilityGrid(
+            bbox_min=bmin,
+            bbox_max=bmax,
+            grid_res=gres,
+            s_min=s_min,
+            s_max=s_max,
+            samples_per_ray=48,
+            device=device,
+        )
+        saved_grid = vis_data.get("grid")
+        if isinstance(saved_grid, torch.Tensor) and saved_grid.numel() == vg.grid.numel():
+            vg.grid.copy_(saved_grid.to(device=device, dtype=torch.uint8))
+        return vg
+    return OnlineVisibilityGrid(
+        bbox_min=fallback_bbox_min,
+        bbox_max=fallback_bbox_max,
+        grid_res=96,
+        s_min=0.1,
+        s_max=fallback_s_max,
+        samples_per_ray=48,
+        device=device,
+    )
+
+
+def resolve_save_map_path(name: str, maps_dir: Path) -> Path:
+    """Resolves a user-entered save name into a safe .pt output path."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        cleaned = f"map_{time.strftime('%Y%m%d_%H%M%S')}.pt"
+    if not cleaned.endswith(".pt"):
+        cleaned += ".pt"
+    p = Path(cleaned)
+    if p.is_absolute() or len(p.parts) > 1:
+        return p
+    return maps_dir / p
+
+
+def atomic_torch_save(obj: Any, path: Path) -> Path:
+    """Atomically writes a PyTorch file via temp sibling + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp_path)
+    os.replace(tmp_path, path)
+    return path
+
+
+def list_saved_maps(maps_dir: Path) -> List[Dict[str, Any]]:
+    """Lists saved .pt files in `maps_dir`, newest first."""
+    if not maps_dir.is_dir():
+        return []
+    entries: List[Tuple[float, Dict[str, Any]]] = []
+    for p in maps_dir.iterdir():
+        if not p.is_file() or p.suffix != ".pt":
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        entries.append((
+            st.st_mtime,
+            {
+                "name": p.name,
+                "path": str(p),
+                "size_mb": round(st.st_size / 1e6, 2),
+                "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+            },
+        ))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in entries]
+
+
+def format_model_mem_str(
+    orig_model: torch.nn.Module,
+    freeze_decoder: bool = False,
+) -> Tuple[float, str]:
+    """Formats the HUD Scene Memory label for any model."""
+    param_bytes = sum(p.numel() * p.element_size() for p in orig_model.parameters())
+    buf_bytes = sum(b.numel() * b.element_size() for b in orig_model.buffers())
+    total_params = sum(p.numel() for p in orig_model.parameters())
+    model_mem_mb = (param_bytes + buf_bytes) / 1e6
+    fp16_storage_mb = (total_params * 2 + buf_bytes) / 1e6
+    if isinstance(orig_model, HashSCKNetwork) and isinstance(orig_model.hash_grid, KeyframeRoutedHashGrid):
+        n_kf = orig_model.hash_grid.num_keyframes
+        frz_tag = " • 1 frozen MLP" if freeze_decoder else " • 1 shared MLP"
+        return model_mem_mb, f"{n_kf} KF{frz_tag} • {fp16_storage_mb:.1f} MB fp16 ({model_mem_mb:.1f} MB fp32)"
+    return model_mem_mb, f"{fp16_storage_mb:.1f} MB fp16 / {model_mem_mb:.1f} MB fp32 ({total_params / 1e6:.2f}M params)"
+
+
+def load_mesh_library(scene_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Loads OBJ mesh assets referenced by `scene_cfg` for the Three.js GT overlay."""
+    mesh_library: Dict[str, Any] = {}
+    mesh_paths = sorted({
+        o["mesh_path"] for o in scene_cfg.get("scene_objects", [])
+        if o.get("type") == "mesh" and o.get("mesh_path")
+    })
+    if mesh_paths:
+        from assets.primitives import load_obj_mesh
+        for mp in mesh_paths:
+            p = Path(mp)
+            if not p.is_file():
+                p = Path(__file__).resolve().parent / mp
+            if p.is_file():
+                verts, faces = load_obj_mesh(p)
+                mesh_library[mp] = {
+                    "verts": np.round(verts.reshape(-1), 4).tolist(),
+                    "faces": faces.reshape(-1).tolist(),
+                }
+    return mesh_library
+
+
+# ==============================================================================
 # 3. Shared Binary Frame Store + Stdlib HTTP Server
 # ==============================================================================
 
@@ -3634,9 +4258,18 @@ class LiveServerState:
         self.sensor_dirty_event = threading.Event()
         self.mesh_dirty_event = threading.Event()
         self.unobs_dirty_event = threading.Event()
+        self.map_io_event = threading.Event()
 
+        self.maps_dir = Path(getattr(args, "maps_dir", "saved_maps"))
+        self.scene_version = 1
+        scene_payload = dict(scene_payload)
+        scene_payload["scene_version"] = self.scene_version
         self.scene_json = json.dumps(scene_payload).encode("utf-8")
         self.raw_scans_blob: Optional[bytes] = raw_scans_blob
+        self._map_io_req: Optional[Dict[str, Any]] = None
+        self._map_io_done: Optional[threading.Event] = None
+        self._map_io_resp: Optional[Dict[str, Any]] = None
+
         self.render_method = args.render_method
         self.render_pos = [float(v) for v in scene_payload["render_pos"]]
         self.render_z_const = float(self.render_pos[2])
@@ -3659,6 +4292,7 @@ class LiveServerState:
         self.latest_blob: Optional[bytes] = None
         self.latest_meta: Dict[str, Any] = {
             "version": 0,
+            "scene_version": self.scene_version,
             "epoch_float": 0.0,
             "total_epochs": args.epochs,
             "step": 0,
@@ -3677,6 +4311,59 @@ class LiveServerState:
         self._last_rngs = np.empty((0,), dtype=np.float32)
         self._last_probs = np.empty((0,), dtype=np.float32)
         self._last_local_probs = np.empty((0,), dtype=np.float32)
+
+    def update_scene(
+        self,
+        scene_payload: Dict[str, Any],
+        raw_scans_blob: Optional[bytes] = None,
+        update_raw_scans: bool = False,
+    ) -> None:
+        """Atomically swaps scene metadata & bumps scene_version so clients hot-reload."""
+        with self.lock:
+            self.scene_version += 1
+            payload = dict(scene_payload)
+            payload["scene_version"] = self.scene_version
+            self.scene_json = json.dumps(payload).encode("utf-8")
+            if "s_max" in payload:
+                self.s_max = float(payload["s_max"])
+            if update_raw_scans:
+                self.raw_scans_blob = raw_scans_blob
+
+    def request_map_io(self, req: Dict[str, Any], timeout: float = 120.0) -> Dict[str, Any]:
+        """Submits a save/load map request from an HTTP handler to the main GPU thread."""
+        with self.lock:
+            if self._map_io_req is not None:
+                return {"ok": False, "error": "Another map save/load operation is already in progress."}
+            done = threading.Event()
+            self._map_io_req = dict(req)
+            self._map_io_done = done
+            self._map_io_resp = None
+            self.map_io_event.set()
+            self.rerender_event.set()
+        if not done.wait(timeout=timeout):
+            with self.lock:
+                self._map_io_req = None
+                self._map_io_done = None
+                self.map_io_event.clear()
+            return {"ok": False, "error": "Timed out waiting for main loop to process map I/O."}
+        with self.lock:
+            return dict(self._map_io_resp or {"ok": False, "error": "No response from main loop."})
+
+    def pop_map_io_request(self) -> Optional[Dict[str, Any]]:
+        """Retrieves a pending map save/load request on the main thread (keeps lock-out until finish)."""
+        with self.lock:
+            return dict(self._map_io_req) if self._map_io_req is not None else None
+
+    def finish_map_io_request(self, resp: Dict[str, Any]) -> None:
+        """Completes the pending map save/load request and wakes the waiting HTTP handler."""
+        with self.lock:
+            self._map_io_resp = dict(resp)
+            done = self._map_io_done
+            self._map_io_req = None
+            self._map_io_done = None
+            self.map_io_event.clear()
+        if done is not None:
+            done.set()
 
     def _pack_blob(
         self,
@@ -3724,6 +4411,7 @@ class LiveServerState:
 
             meta = {
                 "version": self.version,
+                "scene_version": self.scene_version,
                 "epoch_float": float(epoch_float),
                 "total_epochs": int(total_epochs),
                 "step": int(step),
@@ -3753,6 +4441,7 @@ class LiveServerState:
             self.version += 1
             meta = dict(self.latest_meta)
             meta["version"] = self.version
+            meta["scene_version"] = self.scene_version
             meta["paused"] = self.pause_event.is_set()
             meta["render_method"] = self.render_method
             self.latest_meta = meta
@@ -3857,11 +4546,25 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
                 self.end_headers()
                 self.wfile.write(html_bytes)
             elif parsed.path == "/api/scene":
+                with state.lock:
+                    scene_bytes = state.scene_json
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(state.scene_json)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(scene_bytes)))
                 self.end_headers()
-                self.wfile.write(state.scene_json)
+                self.wfile.write(scene_bytes)
+            elif parsed.path == "/api/maps":
+                resp_bytes = json.dumps({
+                    "maps_dir": str(state.maps_dir),
+                    "maps": list_saved_maps(state.maps_dir),
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
             elif parsed.path == "/api/frame":
                 qs = urllib.parse.parse_qs(parsed.query)
                 try:
@@ -3914,7 +4617,8 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
                     self.end_headers()
                     self.wfile.write(blob)
             elif parsed.path == "/api/train_scans":
-                blob = state.raw_scans_blob
+                with state.lock:
+                    blob = state.raw_scans_blob
                 if blob is None:
                     self.send_response(204)
                     self.end_headers()
@@ -3930,18 +4634,43 @@ def start_http_server(state: LiveServerState, host: str, port: int) -> Threading
                 self.end_headers()
 
         def do_POST(self) -> None:
-            if self.path != "/api/control":
-                self.send_response(404)
-                self.end_headers()
-                return
+            parsed = urllib.parse.urlparse(self.path)
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 payload = json.loads(body.decode("utf-8"))
-                cmd = payload.get("action", "")
             except Exception:
                 payload = {}
-                cmd = ""
+
+            if parsed.path == "/api/save_map":
+                name = str(payload.get("name", "")).strip()
+                result = state.request_map_io({"op": "save", "name": name})
+                resp = json.dumps(result).encode("utf-8")
+                self.send_response(200 if result.get("ok") else 400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            if parsed.path == "/api/load_map":
+                req_path = str(payload.get("path", "")).strip()
+                result = state.request_map_io({"op": "load", "path": req_path})
+                resp = json.dumps(result).encode("utf-8")
+                self.send_response(200 if result.get("ok") else 400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+
+            if parsed.path != "/api/control":
+                self.send_response(404)
+                self.end_headers()
+                return
+            cmd = payload.get("action", "")
 
             if cmd == "toggle_pause":
                 if state.pause_event.is_set():
@@ -4153,6 +4882,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gt-style", type=str, choices=["transparent", "both", "wireframe", "off"], default="transparent", help="Initial ground-truth scene overlay style (default: transparent)")
     parser.add_argument("--no-gt-scene", action="store_true", help="Hide ground-truth room overlay on startup (alias for --gt-style off)")
     parser.add_argument("--save-checkpoint", type=str, default=None, help="Optional path to save trained model weights (.pt)")
+    parser.add_argument("--load-map", type=str, default=None, help="Load a saved learned map (.pt) directly into the viewer without retraining")
+    parser.add_argument("--maps-dir", type=str, default="saved_maps", help="Directory for saving/loading learned maps from the UI (default: saved_maps)")
     parser.add_argument("--coord-free", action="store_true", help="(Hash model) Drop world x_mid from cdf_mlp for a strictly SE(3)/loop-closure-invariant decoder")
     parser.add_argument("--save-decoder", type=str, default=None, help="(Hash model) Save compact pretrained MLP decoder (cdf_mlp + cdf_out + ray_drop_head, ~24 KB) to .pt")
     parser.add_argument("--load-decoder", type=str, default=None, help="(Hash model) Load pretrained MLP decoder (.pt) and share it across all chunks in --submap mode")
@@ -4171,124 +4902,147 @@ def run_submap_live(
     hit_masks: np.ndarray,
     scene_cfg: Dict[str, Any],
     train_sensor: LidarProjectionModel,
+    loaded_bundle: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Runs live training + spiral Marching Cubes with a unique HashSCKNetwork (UDF+HashGrid+MLP) per keyframe chunk."""
-    bound = float(args.submap_bound)
-    core_bound = float(args.submap_core) if args.submap_core is not None else float(0.75 * bound)
-    eff_s_max = float(args.s_max) if args.s_max is not None else min(2.0 * bound, 30.0)
-    args.s_max = eff_s_max
+    if loaded_bundle is not None and isinstance(loaded_bundle.get("submap_cfg"), dict):
+        saved_scfg = dict(loaded_bundle["submap_cfg"])
+        saved_scfg["device"] = str(device)
+        sig_scfg = set(inspect.signature(SubmapConfig.__init__).parameters.keys()) - {"self"}
+        submap_cfg = SubmapConfig(**{k: v for k, v in saved_scfg.items() if k in sig_scfg})
+        bound = float(submap_cfg.bound)
+        core_bound = float(submap_cfg.core_bound)
+        eff_s_max = float(submap_cfg.s_max)
+        args.s_max = eff_s_max
+        decoder_state: Optional[Dict[str, Any]] = None
+    else:
+        bound = float(args.submap_bound)
+        core_bound = float(args.submap_core) if args.submap_core is not None else float(0.75 * bound)
+        eff_s_max = float(args.s_max) if args.s_max is not None else min(2.0 * bound, float(train_sensor.max_range))
+        args.s_max = eff_s_max
 
-    decoder_state: Optional[Dict[str, Any]] = None
-    if args.load_decoder:
-        decoder_state = torch.load(args.load_decoder, map_location="cpu", weights_only=True)
-        print(f"[Submap] Loaded pretrained decoder from {args.load_decoder}", flush=True)
+        decoder_state = None
+        if args.load_decoder:
+            decoder_state = torch.load(args.load_decoder, map_location="cpu", weights_only=True)
+            print(f"[Submap] Loaded pretrained decoder from {args.load_decoder}", flush=True)
 
-    use_coords_in_cdf = not bool(args.coord_free)
-    if decoder_state is not None and "use_coords_in_cdf" in decoder_state:
-        use_coords_in_cdf = bool(decoder_state["use_coords_in_cdf"])
+        use_coords_in_cdf = not bool(args.coord_free)
+        if decoder_state is not None and "use_coords_in_cdf" in decoder_state:
+            use_coords_in_cdf = bool(decoder_state["use_coords_in_cdf"])
 
-    cfg_kwargs: Dict[str, Any] = {
-        "bound": bound,
-        "core_bound": core_bound,
-        "s_max": eff_s_max,
-        "spawn_dist": float(args.submap_spawn_dist),
-        "spawn_angle_deg": float(args.submap_spawn_angle),
-        "log2_hashmap_size": int(args.submap_hashmap_log2),
-        "lr_mlp": float(args.lr_mlp),
-        "lr_hash": float(args.lr_hash),
-        "coarse_to_fine": not args.no_coarse_to_fine,
-        "use_coords_in_cdf": use_coords_in_cdf,
-        "device": str(device),
-    }
-    if decoder_state is not None:
-        for dk in ("hidden_dim", "cdf_mlp_layers", "n_levels", "n_features", "cdf_mode", "density_act"):
-            if dk in decoder_state:
-                cfg_kwargs[dk] = decoder_state[dk]
-    for key, val in {
-        "num_knots": args.num_knots,
-        "hidden_dim": args.hidden_dim,
-        "cdf_mlp_layers": args.cdf_mlp_layers,
-        "n_levels": args.n_levels,
-        "max_resolution": args.max_resolution,
-        "num_rounds": args.num_rounds,
-        "cdf_mode": args.cdf_mode,
-        "density_act": args.density_act,
-        "knot_mode": args.knot_mode,
-        "udf_grid_res": args.udf_res,
-        "udf_active_frac": args.udf_active_frac,
-        "udf_band_radius": args.udf_band_radius,
-        "ctf_start_levels": args.ctf_start_levels,
-        "ctf_end_frac": args.ctf_end_frac,
-        "lambda_curv": args.lambda_curv,
-        "curv_samples": args.curv_samples,
-        "lambda_hash_l2": args.lambda_hash_l2,
-        "reg_every": args.reg_every,
-    }.items():
-        if val is not None:
-            cfg_kwargs[key] = val
+        cfg_kwargs: Dict[str, Any] = {
+            "bound": bound,
+            "core_bound": core_bound,
+            "s_max": eff_s_max,
+            "spawn_dist": float(args.submap_spawn_dist),
+            "spawn_angle_deg": float(args.submap_spawn_angle),
+            "log2_hashmap_size": int(args.submap_hashmap_log2),
+            "lr_mlp": float(args.lr_mlp),
+            "lr_hash": float(args.lr_hash),
+            "coarse_to_fine": not args.no_coarse_to_fine,
+            "use_coords_in_cdf": use_coords_in_cdf,
+            "device": str(device),
+        }
+        if decoder_state is not None:
+            for dk in ("hidden_dim", "cdf_mlp_layers", "n_levels", "n_features", "cdf_mode", "density_act"):
+                if dk in decoder_state:
+                    cfg_kwargs[dk] = decoder_state[dk]
+        for key, val in {
+            "num_knots": args.num_knots,
+            "hidden_dim": args.hidden_dim,
+            "cdf_mlp_layers": args.cdf_mlp_layers,
+            "n_levels": args.n_levels,
+            "max_resolution": args.max_resolution,
+            "num_rounds": args.num_rounds,
+            "cdf_mode": args.cdf_mode,
+            "density_act": args.density_act,
+            "knot_mode": args.knot_mode,
+            "udf_grid_res": args.udf_res,
+            "udf_active_frac": args.udf_active_frac,
+            "udf_band_radius": args.udf_band_radius,
+            "ctf_start_levels": args.ctf_start_levels,
+            "ctf_end_frac": args.ctf_end_frac,
+            "lambda_curv": args.lambda_curv,
+            "curv_samples": args.curv_samples,
+            "lambda_hash_l2": args.lambda_hash_l2,
+            "reg_every": args.reg_every,
+        }.items():
+            if val is not None:
+                cfg_kwargs[key] = val
 
-    submap_cfg = SubmapConfig(**cfg_kwargs)
+        submap_cfg = SubmapConfig(**cfg_kwargs)
     mgr = SubmapManager(submap_cfg)
 
-    # 1. Spawn overlapping keyframe chunks along the sensor trajectory
-    poses = load_trajectory_poses(data_dir, rays_o)
-    for T_pose in poses:
-        mgr.maybe_spawn_keyframe(T_pose)
-    n_traj_chunks = len(mgr.chunks)
+    if loaded_bundle is not None and isinstance(loaded_bundle.get("chunks"), list):
+        for ch_d in loaded_bundle["chunks"]:
+            T_kf = ch_d["T_world_from_kf"].to(device=device, dtype=torch.float32)
+            c = mgr.maybe_spawn_keyframe(T_kf, force=True)
+            assert c is not None
+            c.optimizer = None
+            c.model.load_state_dict(ch_d["state_dict"])
+            c.model.eval()
+        n_traj_chunks = int(loaded_bundle.get("n_traj_chunks", len(mgr.chunks)))
+        print(f"[Load Map] Restored {len(mgr.chunks)} legacy submap chunk(s).", flush=True)
+    else:
+        # 1. Spawn overlapping keyframe chunks along the sensor trajectory
+        poses = load_trajectory_poses(data_dir, rays_o)
+        for T_pose in poses:
+            mgr.maybe_spawn_keyframe(T_pose)
+        n_traj_chunks = len(mgr.chunks)
 
-    # 1b. Optionally spawn circumscribing perimeter ring(s) around trajectory keyframes
-    #     so off-trail structures observed from outside get their own chunks.
-    ring_count = max(0, int(args.submap_ring))
-    if ring_count > 0 and mgr.chunks:
-        # Subsample hit points on GPU to pre-filter empty perimeter candidates before allocating models
-        hit_idx = np.nonzero(hit_masks > 0.5)[0]
-        if len(hit_idx) > 65536:
-            hit_idx = hit_idx[np.linspace(0, len(hit_idx) - 1, 65536, dtype=np.int64)]
-        probe_o = torch.from_numpy(rays_o[hit_idx]).to(device)
-        probe_d = torch.from_numpy(rays_d[hit_idx]).to(device)
-        probe_r = torch.from_numpy(hit_ranges[hit_idx]).to(device)
-        probe_hits_w = probe_o + probe_r.unsqueeze(-1) * probe_d  # (P, 3)
+        # 1b. Optionally spawn circumscribing perimeter ring(s) around trajectory keyframes
+        #     so off-trail structures observed from outside get their own chunks.
+        ring_count = max(0, int(args.submap_ring))
+        if ring_count > 0 and mgr.chunks:
+            # Subsample hit points on GPU to pre-filter empty perimeter candidates before allocating models
+            hit_idx = np.nonzero(hit_masks > 0.5)[0]
+            if len(hit_idx) > 65536:
+                hit_idx = hit_idx[np.linspace(0, len(hit_idx) - 1, 65536, dtype=np.int64)]
+            probe_o = torch.from_numpy(rays_o[hit_idx]).to(device)
+            probe_d = torch.from_numpy(rays_d[hit_idx]).to(device)
+            probe_r = torch.from_numpy(hit_ranges[hit_idx]).to(device)
+            probe_hits_w = probe_o + probe_r.unsqueeze(-1) * probe_d  # (P, 3)
 
-        ring_step = min(float(submap_cfg.spawn_dist), 2.0 * bound)
-        min_sep = 0.65 * ring_step
-        base_chunks = list(mgr.chunks)
-        for ring_lvl in range(1, ring_count + 1):
-            offsets = [
-                (dx, dy)
-                for dx in range(-ring_lvl, ring_lvl + 1)
-                for dy in range(-ring_lvl, ring_lvl + 1)
-                if max(abs(dx), abs(dy)) == ring_lvl
-            ]
-            for c_parent in base_chunks:
-                T_p = c_parent.T_world_from_kf
-                R_p = T_p[:3, :3]
-                t_p = T_p[:3, 3]
-                for dx, dy in offsets:
-                    local_off = torch.tensor(
-                        [dx * ring_step, dy * ring_step, 0.0], device=device, dtype=torch.float32
-                    )
-                    cand_pos = t_p + R_p @ local_off
-                    # Skip if too close to any existing chunk center
-                    if any(
-                        float(torch.linalg.norm(cand_pos - ec.center_world).item()) < min_sep
-                        for ec in mgr.chunks
-                    ):
-                        continue
-                    T_cand = make_se3(R=R_p, t=cand_pos, device=device)
-                    # Only allocate chunk if off-trail LiDAR hits actually fall inside its [-bound, +bound]^3 box
-                    pts_loc = transform_points(probe_hits_w, invert_se3(T_cand))
-                    n_in = int((pts_loc.abs() <= bound).all(dim=-1).sum().item())
-                    if n_in >= 16:
-                        mgr.maybe_spawn_keyframe(T_cand, force=True)
+            ring_step = min(float(submap_cfg.spawn_dist), 2.0 * bound)
+            min_sep = 0.65 * ring_step
+            base_chunks = list(mgr.chunks)
+            for ring_lvl in range(1, ring_count + 1):
+                offsets = [
+                    (dx, dy)
+                    for dx in range(-ring_lvl, ring_lvl + 1)
+                    for dy in range(-ring_lvl, ring_lvl + 1)
+                    if max(abs(dx), abs(dy)) == ring_lvl
+                ]
+                for c_parent in base_chunks:
+                    T_p = c_parent.T_world_from_kf
+                    R_p = T_p[:3, :3]
+                    t_p = T_p[:3, 3]
+                    for dx, dy in offsets:
+                        local_off = torch.tensor(
+                            [dx * ring_step, dy * ring_step, 0.0], device=device, dtype=torch.float32
+                        )
+                        cand_pos = t_p + R_p @ local_off
+                        # Skip if too close to any existing chunk center
+                        if any(
+                            float(torch.linalg.norm(cand_pos - ec.center_world).item()) < min_sep
+                            for ec in mgr.chunks
+                        ):
+                            continue
+                        T_cand = make_se3(R=R_p, t=cand_pos, device=device)
+                        # Only allocate chunk if off-trail LiDAR hits actually fall inside its [-bound, +bound]^3 box
+                        pts_loc = transform_points(probe_hits_w, invert_se3(T_cand))
+                        n_in = int((pts_loc.abs() <= bound).all(dim=-1).sum().item())
+                        if n_in >= 16:
+                            mgr.maybe_spawn_keyframe(T_cand, force=True)
 
-    n_ring_chunks = len(mgr.chunks) - n_traj_chunks
-    print(
-        f"[Submap] Spawned {len(mgr.chunks)} chunk(s) "
-        f"({n_traj_chunks} trajectory + {n_ring_chunks} perimeter ring={ring_count}) | "
-        f"bound=±{bound:g}m, core=±{core_bound:g}m, spawn_dist={submap_cfg.spawn_dist:g}m, "
-        f"hashmap=2^{submap_cfg.log2_hashmap_size}",
-        flush=True,
-    )
+        n_ring_chunks = len(mgr.chunks) - n_traj_chunks
+        print(
+            f"[Submap] Spawned {len(mgr.chunks)} chunk(s) "
+            f"({n_traj_chunks} trajectory + {n_ring_chunks} perimeter ring={ring_count}) | "
+            f"bound=±{bound:g}m, core=±{core_bound:g}m, spawn_dist={submap_cfg.spawn_dist:g}m, "
+            f"hashmap=2^{submap_cfg.log2_hashmap_size}",
+            flush=True,
+        )
 
     # 2. Pre-assign & transform training rays into each chunk's local frame + build local UDFs
     low_vram_submap = bool(args.submap_low_vram) or (
@@ -4302,6 +5056,9 @@ def run_submap_live(
     n_total_rays = len(rays_o)
     for c in mgr.chunks:
         c.optimizer = None  # Free pre-created optimizer until needed
+        if loaded_bundle is not None:
+            valid_chunks.append(c)
+            continue
         lo_parts, ld_parts, lr_parts, lm_parts = [], [], [], []
         for s0 in range(0, n_total_rays, slice_sz):
             s1 = min(s0 + slice_sz, n_total_rays)
@@ -4373,39 +5130,53 @@ def run_submap_live(
             f"[Submap] Sharing ONE {tag}SE(3)-invariant decoder across all {len(mgr.chunks)} chunks{src_tag}",
             flush=True,
         )
-    if low_vram_submap:
+    if loaded_bundle is not None:
+        steps_per_epoch = max(1, int(loaded_bundle.get("global_step", 1)))
+        vis_every_steps = max(1, int(round(args.vis_every * steps_per_epoch)))
+    elif low_vram_submap:
         steps_per_epoch = sum(max(1, len(chunk_cpu_rays[c.chunk_id][0]) // max(1, chunk_cpu_rays[c.chunk_id][4])) for c in mgr.chunks)
+        vis_every_steps = max(1, int(round(args.vis_every * steps_per_epoch)))
     else:
         steps_per_epoch = sum(max(1, len(chunk_batchers[c.chunk_id])) for c in mgr.chunks)
-    vis_every_steps = max(1, int(round(args.vis_every * steps_per_epoch)))
-    print(
-        f"[Submap] Assigned rays & built {len(mgr.chunks)} local CoarseUDFGrids in "
-        f"{time.perf_counter() - t_assign0:.2f}s | {steps_per_epoch} batches/epoch"
-        + (" [Low-VRAM Sequential Mode]" if low_vram_submap else ""),
-        flush=True,
-    )
+        vis_every_steps = max(1, int(round(args.vis_every * steps_per_epoch)))
+    if loaded_bundle is None:
+        print(
+            f"[Submap] Assigned rays & built {len(mgr.chunks)} local CoarseUDFGrids in "
+            f"{time.perf_counter() - t_assign0:.2f}s | {steps_per_epoch} batches/epoch"
+            + (" [Low-VRAM Sequential Mode]" if low_vram_submap else ""),
+            flush=True,
+        )
 
     # 3. Global scene bbox, visibility grid, and viewer chunk boxes
     mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, eff_s_max)
-    vis_grid = OnlineVisibilityGrid(
-        bbox_min=mesh_bbox_min,
-        bbox_max=mesh_bbox_max,
-        grid_res=96,
-        s_min=0.1,
-        s_max=eff_s_max,
-        samples_per_ray=48,
-        device=device,
-    )
-    # Populate visibility grid upfront in VRAM-safe 50k-ray slices
-    vis_slice_sz = 50_000
-    for s0 in range(0, n_total_rays, vis_slice_sz):
-        s1 = min(s0 + vis_slice_sz, n_total_rays)
-        vis_grid.update_batch(
-            torch.from_numpy(rays_o[s0:s1]).to(device),
-            torch.from_numpy(rays_d[s0:s1]).to(device),
-            torch.from_numpy(hit_ranges[s0:s1]).to(device),
-            torch.from_numpy(hit_masks[s0:s1]).to(device),
+    if loaded_bundle is not None and loaded_bundle.get("vis_grid") is not None:
+        vis_grid = restore_vis_grid(
+            vis_data=loaded_bundle.get("vis_grid"),
+            fallback_bbox_min=mesh_bbox_min,
+            fallback_bbox_max=mesh_bbox_max,
+            fallback_s_max=eff_s_max,
+            device=device,
         )
+    else:
+        vis_grid = OnlineVisibilityGrid(
+            bbox_min=mesh_bbox_min,
+            bbox_max=mesh_bbox_max,
+            grid_res=96,
+            s_min=0.1,
+            s_max=eff_s_max,
+            samples_per_ray=48,
+            device=device,
+        )
+        # Populate visibility grid upfront in VRAM-safe 50k-ray slices
+        vis_slice_sz = 50_000
+        for s0 in range(0, n_total_rays, vis_slice_sz):
+            s1 = min(s0 + vis_slice_sz, n_total_rays)
+            vis_grid.update_batch(
+                torch.from_numpy(rays_o[s0:s1]).to(device),
+                torch.from_numpy(rays_d[s0:s1]).to(device),
+                torch.from_numpy(hit_ranges[s0:s1]).to(device),
+                torch.from_numpy(hit_masks[s0:s1]).to(device),
+            )
 
     mesh_chunks_payload = []
     for c in mgr.chunks:
@@ -4480,6 +5251,7 @@ def run_submap_live(
 
     scene_payload = {
         "model": "submap-hash",
+        "data_dir": str(data_dir),
         "model_mem_mb": model_mem_mb,
         "model_mem_str": model_mem_str,
         "raw_train_mem_str": compute_raw_training_storage_str(data_dir, hit_masks),
@@ -4600,7 +5372,18 @@ def run_submap_live(
         if not enabled:
             return
 
-        order = spiral_submap_order(mgr.chunks, cur_pos, ring_step=submap_cfg.spawn_dist)
+        # Visit trajectory keyframes in keyframe order first, then spiral any perimeter ring chunks from KF 0
+        traj_chunks = [c for c in mgr.chunks if c.chunk_id < n_traj_chunks]
+        ring_chunks = [c for c in mgr.chunks if c.chunk_id >= n_traj_chunks]
+        if ring_chunks:
+            kf0_pos = (
+                mgr.chunks[0].center_world.detach().cpu().tolist()
+                if mgr.chunks
+                else cur_pos
+            )
+            order = traj_chunks + spiral_submap_order(ring_chunks, kf0_pos, ring_step=submap_cfg.spawn_dist)
+        else:
+            order = traj_chunks if traj_chunks else spiral_submap_order(mgr.chunks, cur_pos, ring_step=submap_cfg.spawn_dist)
         t_m0 = time.perf_counter()
         use_sparse = res > 128
         target_mode = "sparse" if use_sparse else "dense"
@@ -4612,6 +5395,7 @@ def run_submap_live(
                 or state.reset_event.is_set()
                 or state.mesh_dirty_event.is_set()
                 or state.sensor_dirty_event.is_set()
+                or state.map_io_event.is_set()
             ):
                 break
             cid = c.chunk_id
@@ -4851,8 +5635,174 @@ def run_submap_live(
                 c.model.hash_grid.set_active_levels(c.model.hash_grid.n_levels)
         return opts, scheds
 
+    submap_loaded_start = loaded_bundle is not None
+    submap_view_epoch = float(loaded_bundle.get("epoch_float", args.epochs)) if loaded_bundle is not None else 0.0
+    submap_view_step = max(1, int(loaded_bundle.get("global_step", 1))) if loaded_bundle is not None else 0
+    submap_view_loss = (
+        float(loaded_bundle["last_loss"])
+        if (loaded_bundle is not None and loaded_bundle.get("last_loss") is not None)
+        else float("nan")
+    )
+    submap_view_hist = (
+        [float(x) for x in (loaded_bundle.get("loss_history") or [])]
+        if loaded_bundle is not None
+        else []
+    )
+
+    def handle_submap_io(epoch_float_now: float, global_step_now: int, last_loss_now: float) -> Optional[str]:
+        nonlocal mgr, submap_cfg, n_traj_chunks, vis_grid
+        nonlocal submap_view_epoch, submap_view_step, submap_view_loss, submap_view_hist
+        req = state.pop_map_io_request()
+        if req is None:
+            return None
+        op = req.get("op", "")
+        try:
+            if op == "save":
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                with state.lock:
+                    r_pos = list(state.render_pos)
+                    r_emin = float(state.render_elev_min)
+                    r_emax = float(state.render_elev_max)
+                    r_ch = int(state.render_channels)
+                    l_hist = list(state.loss_history)
+                bundle: Dict[str, Any] = {
+                    "format": LEARNED_MAP_FORMAT,
+                    "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "mode": "submap-legacy",
+                    "data_dir": str(data_dir),
+                    "s_max": float(eff_s_max),
+                    "mesh_bbox_min": [float(v) for v in mesh_bbox_min],
+                    "mesh_bbox_max": [float(v) for v in mesh_bbox_max],
+                    "render_pos": r_pos,
+                    "render_elev_min": r_emin,
+                    "render_elev_max": r_emax,
+                    "render_channels": r_ch,
+                    "epoch_float": float(epoch_float_now),
+                    "total_epochs": int(args.epochs),
+                    "global_step": int(global_step_now),
+                    "last_loss": float(last_loss_now) if np.isfinite(last_loss_now) else None,
+                    "loss_history": l_hist,
+                    "submap_cfg": dataclasses.asdict(submap_cfg),
+                    "n_traj_chunks": int(n_traj_chunks),
+                    "chunks": [
+                        {
+                            "chunk_id": int(c.chunk_id),
+                            "T_world_from_kf": c.T_world_from_kf.detach().cpu(),
+                            "bound": float(c.bound),
+                            "core_bound": float(c.core_bound),
+                            "state_dict": {k: v.detach().cpu() for k, v in c.model.state_dict().items()},
+                        }
+                        for c in mgr.chunks
+                    ],
+                    "vis_grid": serialize_vis_grid(vis_grid),
+                    "freeze_decoder": bool(args.freeze_decoder),
+                }
+                out_path = resolve_save_map_path(req.get("name", ""), state.maps_dir)
+                atomic_torch_save(bundle, out_path)
+                size_mb = out_path.stat().st_size / 1e6
+                print(
+                    f"[Save Map] Saved legacy submap ({len(mgr.chunks)} chunks) -> {out_path} ({size_mb:.2f} MB)",
+                    flush=True,
+                )
+                state.finish_map_io_request({
+                    "ok": True,
+                    "path": str(out_path),
+                    "name": out_path.name,
+                    "size_mb": round(size_mb, 2),
+                    "mode": "submap-legacy",
+                })
+                return "saved"
+
+            if op == "load":
+                raw_path = str(req.get("path", "")).strip()
+                load_path = Path(raw_path)
+                if not load_path.is_file():
+                    cand = state.maps_dir / load_path
+                    if cand.is_file():
+                        load_path = cand
+                if not load_path.is_file():
+                    state.finish_map_io_request({"ok": False, "error": f"File not found: {raw_path}"})
+                    return None
+                ckpt = torch.load(load_path, map_location="cpu", weights_only=False)
+                if not (isinstance(ckpt, dict) and ckpt.get("format") == LEARNED_MAP_FORMAT and ckpt.get("mode") == "submap-legacy"):
+                    state.finish_map_io_request({
+                        "ok": False,
+                        "error": f"'{load_path.name}' is not a legacy submap; launch with: ./train_live.py --load-map {load_path}",
+                    })
+                    return None
+                saved_scfg = dict(ckpt["submap_cfg"])
+                saved_scfg["device"] = str(device)
+                sig_scfg = set(inspect.signature(SubmapConfig.__init__).parameters.keys()) - {"self"}
+                submap_cfg = SubmapConfig(**{k: v for k, v in saved_scfg.items() if k in sig_scfg})
+                mgr = SubmapManager(submap_cfg)
+                for ch_d in ckpt["chunks"]:
+                    T_kf = ch_d["T_world_from_kf"].to(device=device, dtype=torch.float32)
+                    c = mgr.maybe_spawn_keyframe(T_kf, force=True)
+                    assert c is not None
+                    c.optimizer = None
+                    c.model.load_state_dict(ch_d["state_dict"])
+                    c.model.eval()
+                n_traj_chunks = int(ckpt.get("n_traj_chunks", len(mgr.chunks)))
+                if ckpt.get("vis_grid") is not None:
+                    vis_grid = restore_vis_grid(
+                        ckpt.get("vis_grid"), mesh_bbox_min, mesh_bbox_max, eff_s_max, device
+                    )
+                submap_view_epoch = float(ckpt.get("epoch_float", args.epochs))
+                submap_view_step = max(1, int(ckpt.get("global_step", 1)))
+                raw_ll = ckpt.get("last_loss", None)
+                submap_view_loss = float(raw_ll) if raw_ll is not None else float("nan")
+                submap_view_hist = [float(x) for x in (ckpt.get("loss_history") or [])]
+                chunk_vol_cache.clear()
+                chunk_mesh_cache.clear()
+                with state.lock:
+                    state.loss_history = list(submap_view_hist)
+                state.pause_event.clear()
+                state.rerender_event.set()
+                print(f"[Load Map] Loaded legacy submap ({len(mgr.chunks)} chunks) <- {load_path}", flush=True)
+                state.finish_map_io_request({
+                    "ok": True,
+                    "path": str(load_path),
+                    "name": load_path.name,
+                    "mode": "submap-legacy",
+                    "epoch_float": submap_view_epoch,
+                    "data_dir": str(data_dir),
+                })
+                return "loaded"
+
+            state.finish_map_io_request({"ok": False, "error": f"Unknown map I/O op: {op!r}"})
+            return None
+        except Exception as exc:
+            print(f"[Submap Map I/O Error] {op}: {exc}", flush=True)
+            state.finish_map_io_request({"ok": False, "error": str(exc)})
+            return None
+
     try:
         while not state.stop_event.is_set():
+            if submap_loaded_start:
+                global_step = submap_view_step
+                last_loss = submap_view_loss
+                last_rps = 0.0
+                with state.lock:
+                    state.loss_history = list(submap_view_hist)
+                chunk_vol_cache.clear()
+                chunk_mesh_cache.clear()
+                state.rerender_event.clear()
+                push_render(submap_view_epoch, global_step, last_loss, 0.0, "Loaded", append_loss=False)
+                print(f"Loaded legacy submap ready! Viewer live at {url} (Ctrl+C to exit).", flush=True)
+                while not state.stop_event.is_set():
+                    if state.map_io_event.is_set():
+                        io_res = handle_submap_io(submap_view_epoch, global_step, last_loss)
+                        if io_res == "loaded":
+                            global_step = submap_view_step
+                            last_loss = submap_view_loss
+                            continue
+                    if state.rerender_event.is_set():
+                        state.rerender_event.clear()
+                        push_render(submap_view_epoch, global_step, last_loss, 0.0, "Loaded", append_loss=False)
+                    time.sleep(0.05)
+                break
+
             global_step = 0
             last_loss = float("nan")
             last_rps = 0.0
@@ -5197,7 +6147,15 @@ def run_submap_live(
                 break
 
             print(f"Training complete! Submap viewer live at {url} (press R to retrain, Ctrl+C to exit).", flush=True)
+            submap_view_epoch = global_step / steps_per_epoch
             while not state.stop_event.is_set():
+                if state.map_io_event.is_set():
+                    io_res = handle_submap_io(submap_view_epoch, global_step, last_loss)
+                    if io_res == "loaded":
+                        global_step = submap_view_step
+                        last_loss = submap_view_loss
+                        last_rps = 0.0
+                        continue
                 if state.reset_event.is_set():
                     state.reset_event.clear()
                     state.pause_event.clear()
@@ -5207,8 +6165,8 @@ def run_submap_live(
                     break
                 if state.rerender_event.is_set():
                     state.rerender_event.clear()
-                    push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Complete", append_loss=False)
-                time.sleep(0.1)
+                    push_render(submap_view_epoch, global_step, last_loss, last_rps, "Complete", append_loss=False)
+                time.sleep(0.05)
     except KeyboardInterrupt:
         print("\nShutting down live submap viewer...", flush=True)
     finally:
@@ -5220,6 +6178,52 @@ def main() -> None:
     args = parse_args()
     if args.vis_every <= 0.0:
         raise ValueError("--vis-every must be strictly positive (e.g. 0.25 or 1.0).")
+
+    cli_args = sys.argv[1:]
+    cli_has_data_dir = any(a == "--data-dir" or a.startswith("--data-dir=") for a in cli_args)
+    cli_has_render_pos = any(a == "--render-pos" or a.startswith("--render-pos=") for a in cli_args)
+    cli_has_s_max = any(a == "--s-max" or a.startswith("--s-max=") for a in cli_args)
+
+    startup_bundle: Optional[Dict[str, Any]] = None
+    startup_is_full_bundle = False
+    if args.load_map:
+        load_map_path = Path(args.load_map)
+        if not load_map_path.is_file():
+            candidate = Path(args.maps_dir) / load_map_path
+            if candidate.is_file():
+                load_map_path = candidate
+        if not load_map_path.is_file():
+            raise FileNotFoundError(f"Saved map file not found: {args.load_map}")
+        print(f"Loading saved map from '{load_map_path}'...", flush=True)
+        startup_bundle = torch.load(load_map_path, map_location="cpu", weights_only=False)
+        if isinstance(startup_bundle, dict) and startup_bundle.get("format") == LEARNED_MAP_FORMAT:
+            startup_is_full_bundle = True
+            saved_dir = startup_bundle.get("data_dir")
+            if not cli_has_data_dir and saved_dir and Path(saved_dir).is_dir():
+                args.data_dir = str(saved_dir)
+            if not cli_has_render_pos and startup_bundle.get("render_pos") is not None:
+                args.render_pos = [float(v) for v in startup_bundle["render_pos"]]
+            if not cli_has_s_max and startup_bundle.get("s_max") is not None:
+                args.s_max = float(startup_bundle["s_max"])
+            b_mode = str(startup_bundle.get("mode", "hash"))
+            if b_mode == "submap-legacy":
+                args.submap_legacy = True
+                args.submap = False
+                args.model = "hash"
+            elif b_mode == "ray-submap":
+                args.submap = True
+                args.submap_legacy = False
+                args.model = "hash"
+            elif b_mode == "fourier":
+                args.model = "fourier"
+                args.submap = False
+                args.submap_legacy = False
+            else:
+                args.model = "hash"
+                args.submap = False
+                args.submap_legacy = False
+            if startup_bundle.get("freeze_decoder"):
+                args.freeze_decoder = True
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
@@ -5273,11 +6277,12 @@ def main() -> None:
             hit_masks=hit_masks,
             scene_cfg=scene_cfg,
             train_sensor=train_sensor,
+            loaded_bundle=(startup_bundle if startup_is_full_bundle else None),
         )
         return
 
     ray_submap_kfs: List[torch.Tensor] = []
-    if args.submap:
+    if args.submap and not startup_is_full_bundle:
         all_poses = load_trajectory_poses(data_dir, rays_o)
         kf_centers_np: List[np.ndarray] = []
         for T_p in all_poses:
@@ -5310,8 +6315,7 @@ def main() -> None:
         flush=True,
     )
 
-    # 2. Compute tight scene AABB and build model (defaults to HashSCKNetwork)
-    model_cls = HashSCKNetwork if args.model == "hash" else DeeperSCKNetwork
+    # 2. Compute tight scene AABB and build model (or restore from --load-map)
     if args.s_max is not None:
         eff_s_max = float(args.s_max)
     else:
@@ -5319,7 +6323,22 @@ def main() -> None:
         data_max_r = float(valid_r.max()) if len(valid_r) > 0 else 15.0
         eff_s_max = float(min(float(train_sensor.max_range), max(15.0, math.ceil(data_max_r))))
     mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, eff_s_max)
-    if args.model == "hash":
+
+    if startup_is_full_bundle and startup_bundle is not None:
+        model, ray_submap_kfs = build_model_from_map_bundle(startup_bundle, device=device)
+        args.s_max = float(model.s_max)
+        if startup_bundle.get("mesh_bbox_min") is not None and startup_bundle.get("mesh_bbox_max") is not None:
+            mesh_bbox_min = tuple(float(v) for v in startup_bundle["mesh_bbox_min"])
+            mesh_bbox_max = tuple(float(v) for v in startup_bundle["mesh_bbox_max"])
+        print(
+            f"[Load Map] Restored {startup_bundle.get('mode', 'hash')} model "
+            f"(ep {float(startup_bundle.get('epoch_float', 0.0)):.2f}, s_max={args.s_max:g}m, "
+            f"{len(ray_submap_kfs)} KF)" if ray_submap_kfs else
+            f"[Load Map] Restored {startup_bundle.get('mode', 'hash')} model "
+            f"(ep {float(startup_bundle.get('epoch_float', 0.0)):.2f}, s_max={args.s_max:g}m)",
+            flush=True,
+        )
+    elif args.model == "hash":
         bbox_bound = max(
             max(abs(v) for v in mesh_bbox_min),
             max(abs(v) for v in mesh_bbox_max),
@@ -5431,7 +6450,30 @@ def main() -> None:
         model = DeeperSCKNetwork(**fourier_kwargs).to(device)
         args.s_max = float(model.s_max)
 
-    if args.compile:
+    loaded_start = False
+    loaded_epoch_float = 0.0
+    loaded_total_epochs = int(args.epochs)
+    loaded_global_step = 0
+    loaded_last_loss = float("nan")
+    loaded_loss_history: List[float] = []
+
+    if startup_bundle is not None:
+        if not startup_is_full_bundle:
+            model.load_state_dict(startup_bundle)
+            model.eval()
+            print(f"[Load Map] Loaded raw checkpoint weights from '{args.load_map}'", flush=True)
+            loaded_epoch_float = float(args.epochs)
+            loaded_global_step = max(1, args.epochs * steps_per_epoch)
+        else:
+            loaded_epoch_float = float(startup_bundle.get("epoch_float", args.epochs))
+            loaded_total_epochs = int(startup_bundle.get("total_epochs", max(1, int(round(loaded_epoch_float)) or args.epochs)))
+            loaded_global_step = max(1, int(startup_bundle.get("global_step", max(1, int(round(loaded_epoch_float * steps_per_epoch))))))
+            raw_ll = startup_bundle.get("last_loss", None)
+            loaded_last_loss = float(raw_ll) if raw_ll is not None else float("nan")
+            loaded_loss_history = [float(x) for x in (startup_bundle.get("loss_history") or [])]
+        loaded_start = True
+
+    if args.compile and not loaded_start:
         if args.submap:
             print("Wrapping loss with torch.compile() (skipping model compile for dynamic keyframe routing)...", flush=True)
         else:
@@ -5446,9 +6488,18 @@ def main() -> None:
         sck_loss_fn = compute_sck_loss
 
     # 3. Pre-cache novel-view rays on GPU (dynamically rebuilt when user adjusts HUD sliders)
-    init_elev_min = float(args.render_elev_min) if args.render_elev_min is not None else float(train_sensor.elevation_min_deg)
-    init_elev_max = float(args.render_elev_max) if args.render_elev_max is not None else float(train_sensor.elevation_max_deg)
-    init_channels = int(args.render_channels) if args.render_channels is not None else int(train_sensor.num_detectors)
+    saved_emin = startup_bundle.get("render_elev_min") if startup_is_full_bundle and startup_bundle is not None else None
+    saved_emax = startup_bundle.get("render_elev_max") if startup_is_full_bundle and startup_bundle is not None else None
+    saved_ch = startup_bundle.get("render_channels") if startup_is_full_bundle and startup_bundle is not None else None
+    init_elev_min = float(args.render_elev_min) if args.render_elev_min is not None else (
+        float(saved_emin) if saved_emin is not None else float(train_sensor.elevation_min_deg)
+    )
+    init_elev_max = float(args.render_elev_max) if args.render_elev_max is not None else (
+        float(saved_emax) if saved_emax is not None else float(train_sensor.elevation_max_deg)
+    )
+    init_channels = int(args.render_channels) if args.render_channels is not None else (
+        int(saved_ch) if saved_ch is not None else int(train_sensor.num_detectors)
+    )
 
     def build_render_rays(
         elev_min: float,
@@ -5500,75 +6551,58 @@ def main() -> None:
         render_pos=args.render_pos,
         device=device,
     )
-    vis_grid = OnlineVisibilityGrid(
-        bbox_min=mesh_bbox_min,
-        bbox_max=mesh_bbox_max,
-        grid_res=96,
-        s_min=0.1,
-        s_max=args.s_max,
-        samples_per_ray=48,
+    vis_grid = restore_vis_grid(
+        vis_data=(startup_bundle.get("vis_grid") if startup_is_full_bundle and startup_bundle is not None else None),
+        fallback_bbox_min=mesh_bbox_min,
+        fallback_bbox_max=mesh_bbox_max,
+        fallback_s_max=args.s_max,
         device=device,
     )
+    if loaded_start and not bool(vis_grid.grid.any().item()):
+        # Backfill observed mask from dataset rays (~30ms) if the checkpoint didn't include one
+        for b_vis in dataloader:
+            vis_grid.update_batch(b_vis["ray_o"], b_vis["ray_d"], b_vis["hit_range"], b_vis["hit_mask"])
+
     chunk_vol_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
     chunk_mesh_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
 
-    param_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
-    buf_bytes = sum(b.numel() * b.element_size() for b in model.buffers())
-    total_params = sum(p.numel() for p in model.parameters())
-    model_mem_mb = (param_bytes + buf_bytes) / 1e6
-    # Compact fp16 storage footprint (fp16 weights + existing fp16 UDF buffers)
-    fp16_storage_mb = (total_params * 2 + buf_bytes) / 1e6
-    if args.submap and ray_submap_kfs:
-        frz_tag = " • 1 frozen MLP" if args.freeze_decoder else " • 1 shared MLP"
-        model_mem_str = f"{len(ray_submap_kfs)} KF{frz_tag} • {fp16_storage_mb:.1f} MB fp16 ({model_mem_mb:.1f} MB fp32)"
-    else:
-        model_mem_str = f"{fp16_storage_mb:.1f} MB fp16 / {model_mem_mb:.1f} MB fp32 ({total_params / 1e6:.2f}M params)"
+    orig_model = getattr(model, "_orig_mod", model)
+    model_mem_mb, model_mem_str = format_model_mem_str(orig_model, freeze_decoder=bool(args.freeze_decoder))
+    mesh_library = load_mesh_library(scene_cfg)
 
-    mesh_library: Dict[str, Any] = {}
-    mesh_paths = sorted({
-        o["mesh_path"] for o in scene_cfg.get("scene_objects", [])
-        if o.get("type") == "mesh" and o.get("mesh_path")
-    })
-    if mesh_paths:
-        from assets.primitives import load_obj_mesh
-        for mp in mesh_paths:
-            p = Path(mp)
-            if not p.is_file():
-                p = Path(__file__).resolve().parent / mp
-            if p.is_file():
-                verts, faces = load_obj_mesh(p)
-                mesh_library[mp] = {
-                    "verts": np.round(verts.reshape(-1), 4).tolist(),
-                    "faces": faces.reshape(-1).tolist(),
-                }
+    def _build_scene_payload() -> Dict[str, Any]:
+        orig_m = getattr(model, "_orig_mod", model)
+        m_mb, m_str = format_model_mem_str(orig_m, freeze_decoder=bool(args.freeze_decoder))
+        return {
+            "model": "ray-submap" if args.submap else args.model,
+            "data_dir": str(data_dir),
+            "model_mem_mb": m_mb,
+            "model_mem_str": m_str,
+            "raw_train_mem_str": compute_raw_training_storage_str(data_dir, hit_masks),
+            "s_max": args.s_max,
+            "render_pos": list(args.render_pos),
+            "no_gt_scene": args.no_gt_scene,
+            "gt_style": args.gt_style,
+            "point_style": args.point_style,
+            "color_by": args.color_by,
+            "render_elev_min": init_elev_min,
+            "render_elev_max": init_elev_max,
+            "render_channels": init_channels,
+            "mesh_iso": args.mesh_iso,
+            "clump_isolate": args.clump_isolate,
+            "mask_unobserved": not args.no_mask_unobserved,
+            "show_unobserved": args.show_unobserved,
+            "show_train_scans": args.show_train_scans,
+            "mesh_res": args.mesh_res,
+            "mesh_chunk_size": args.mesh_chunk_size,
+            "mesh_ncx": mesh_ncx,
+            "mesh_ncy": mesh_ncy,
+            "mesh_chunks": mesh_chunks,
+            "scene_objects": scene_cfg.get("scene_objects", []),
+            "mesh_library": mesh_library,
+        }
 
-    scene_payload = {
-        "model": "ray-submap" if args.submap else args.model,
-        "model_mem_mb": model_mem_mb,
-        "model_mem_str": model_mem_str,
-        "raw_train_mem_str": compute_raw_training_storage_str(data_dir, hit_masks),
-        "s_max": args.s_max,
-        "render_pos": args.render_pos,
-        "no_gt_scene": args.no_gt_scene,
-        "gt_style": args.gt_style,
-        "point_style": args.point_style,
-        "color_by": args.color_by,
-        "render_elev_min": init_elev_min,
-        "render_elev_max": init_elev_max,
-        "render_channels": init_channels,
-        "mesh_iso": args.mesh_iso,
-        "clump_isolate": args.clump_isolate,
-        "mask_unobserved": not args.no_mask_unobserved,
-        "show_unobserved": args.show_unobserved,
-        "show_train_scans": args.show_train_scans,
-        "mesh_res": args.mesh_res,
-        "mesh_chunk_size": args.mesh_chunk_size,
-        "mesh_ncx": mesh_ncx,
-        "mesh_ncy": mesh_ncy,
-        "mesh_chunks": mesh_chunks,
-        "scene_objects": scene_cfg.get("scene_objects", []),
-        "mesh_library": mesh_library,
-    }
+    scene_payload = _build_scene_payload()
     raw_scans_blob = build_raw_train_scans_blob(
         data_dir=data_dir,
         rays_o=rays_o,
@@ -5651,6 +6685,12 @@ def main() -> None:
             epoch_float=epoch_float,
         )
 
+    # Collect trajectory/keyframe XY centers for keyframe-first Marching Cubes ordering
+    traj_poses_for_mesh = ray_submap_kfs if (args.submap and ray_submap_kfs) else load_trajectory_poses(data_dir, rays_o)
+    mesh_kf_xy: List[Tuple[float, float]] = [
+        (float(T_p[0, 3].item()), float(T_p[1, 3].item())) for T_p in traj_poses_for_mesh
+    ]
+
     def push_mesh(epoch_float: float, step: int, force_eval: bool = False) -> None:
         with state.lock:
             enabled = state.mesh_enabled
@@ -5662,14 +6702,22 @@ def main() -> None:
         if not enabled:
             return
 
-        # Determine which chunk the virtual sensor currently occupies and spiral outward
-        gx0, gy0, _ = mesh_bbox_min
-        gx1, gy1, _ = mesh_bbox_max
-        csx = max(gx1 - gx0, 1e-3) / mesh_ncx
-        csy = max(gy1 - gy0, 1e-3) / mesh_ncy
-        start_cx = int(math.floor((cur_pos[0] - gx0) / csx))
-        start_cy = int(math.floor((cur_pos[1] - gy0) / csy))
-        order = spiral_chunk_order(mesh_ncx, mesh_ncy, start_cx, start_cy)
+        # Order chunks by keyframe locations first (supporting live SE(3) pose updates),
+        # then spiral outward from the keyframes instead of starting at the world origin.
+        orig_m = getattr(model, "_orig_mod", model)
+        if hasattr(orig_m, "hash_grid") and isinstance(orig_m.hash_grid, KeyframeRoutedHashGrid):
+            c_np = orig_m.hash_grid.kf_centers.detach().cpu().numpy()
+            kf_xy_now: List[Tuple[float, float]] = [(float(p[0]), float(p[1])) for p in c_np]
+        else:
+            kf_xy_now = mesh_kf_xy
+        order = keyframe_then_spiral_chunk_order(
+            mesh_ncx,
+            mesh_ncy,
+            mesh_bbox_min,
+            mesh_bbox_max,
+            keyframe_positions=kf_xy_now,
+            fallback_pos=cur_pos,
+        )
 
         t_m0 = time.perf_counter()
         use_sparse = res > 128
@@ -5682,6 +6730,7 @@ def main() -> None:
                 or state.reset_event.is_set()
                 or state.mesh_dirty_event.is_set()
                 or state.sensor_dirty_event.is_set()
+                or state.map_io_event.is_set()
             ):
                 break
 
@@ -5841,6 +6890,7 @@ def main() -> None:
         rps: float,
         status: str,
         append_loss: bool = True,
+        total_epochs_override: Optional[int] = None,
     ) -> None:
         nonlocal render_rays_o, render_rays_d, render_grid_shape
         aux_only_dirty = (
@@ -5884,7 +6934,7 @@ def main() -> None:
                 probs=probs,
                 local_probs=local_probs,
                 epoch_float=epoch_float,
-                total_epochs=args.epochs,
+                total_epochs=(total_epochs_override if total_epochs_override is not None else args.epochs),
                 step=step,
                 loss_val=loss_val,
                 rays_per_sec=rps,
@@ -5895,12 +6945,12 @@ def main() -> None:
         push_mesh(epoch_float, step)
         push_unobs(epoch_float)
 
-    # 5. Train directly on the main thread at 100% native GPU speed
+    # 5. Train directly on the main thread at 100% native GPU speed (or start directly in Loaded view mode)
     orig_model = getattr(model, "_orig_mod", model)
     total_train_steps = max(1, args.epochs * steps_per_epoch)
     use_ctf = (args.model == "hash") and orig_model.coarse_to_fine
     ctf_steps = max(1.0, float(orig_model.ctf_end_frac) * total_train_steps) if args.model == "hash" else 1.0
-    if args.model == "hash":
+    if args.model == "hash" and not loaded_start:
         if orig_model.knot_mode == "udf":
             shift_lr_str = f" (coarse UDF knot placer, online={args.udf_online})"
         elif orig_model.shift_hash_grid is not None:
@@ -5917,241 +6967,543 @@ def main() -> None:
             flush=True,
         )
 
-    try:
-        while not state.stop_event.is_set():
-            optimizer, scheduler, mlp_params = make_optimizer_and_scheduler(
-                model, args, device, total_steps=total_train_steps
-            )
-            global_step = 0
-            ctf_done = False
-            last_loss = float("nan")
-            last_rps = 0.0
-            active_lvls = float(orig_model.hash_grid.n_levels) if args.model == "hash" else 0.0
+    def handle_map_io(
+        epoch_float_now: float,
+        total_epochs_now: int,
+        global_step_now: int,
+        last_loss_now: float,
+    ) -> Optional[str]:
+        """Processes pending UI Save Map / Load Map requests safely on the main GPU thread."""
+        nonlocal model, orig_model, ray_submap_kfs, data_dir
+        nonlocal rays_o, rays_d, hit_ranges, hit_masks, scene_cfg, train_sensor
+        nonlocal dataloader, steps_per_epoch, vis_every_steps
+        nonlocal mesh_bbox_min, mesh_bbox_max, mesh_chunks, mesh_ncx, mesh_ncy, chunk_lookup
+        nonlocal kf_probe_rays_o, kf_probe_rays_d, vis_grid, mesh_library, mesh_kf_xy
+        nonlocal total_train_steps, use_ctf, ctf_steps
+        nonlocal loaded_epoch_float, loaded_total_epochs, loaded_global_step, loaded_last_loss, loaded_loss_history
 
-            with state.lock:
-                state.loss_history.clear()
-            vis_grid.reset()
-            if args.model == "hash":
-                if orig_model.knot_mode == "udf" and args.udf_online and orig_model.udf_grid is not None:
-                    orig_model.udf_grid.clear()
-                if use_ctf:
-                    active_lvls = orig_model.set_coarse_to_fine_progress(0.0)
-                else:
-                    orig_model.hash_grid.set_active_levels(orig_model.hash_grid.n_levels)
-            chunk_vol_cache.clear()
-            chunk_mesh_cache.clear()
-            push_render(0.0, 0, float("nan"), 0.0, "Untrained", append_loss=False)
+        req = state.pop_map_io_request()
+        if req is None:
+            return None
 
-            restarted = False
-            for epoch in range(args.epochs):
+        op = req.get("op", "")
+        try:
+            if op == "save":
                 if device.type == "cuda":
                     torch.cuda.synchronize()
-                epoch_t0 = time.perf_counter()
-                window_t0 = epoch_t0
-                window_rays = 0
-                window_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
-                window_batches = 0
-                epoch_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
-
-                model.train()
-                for batch in dataloader:
-                    if state.reset_event.is_set():
-                        state.reset_event.clear()
-                        state.pause_event.clear()
-                        model.reset_weights()
-                        print("\n[Reset] Weights re-initialized in-place — restarting from Epoch 0.", flush=True)
-                        restarted = True
-                        break
-
-                    while state.pause_event.is_set():
-                        if state.reset_event.is_set():
-                            break
-                        if state.rerender_event.is_set():
-                            state.rerender_event.clear()
-                            push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Paused", append_loss=False)
-                        time.sleep(0.05)
-
-                    if state.reset_event.is_set():
-                        state.reset_event.clear()
-                        state.pause_event.clear()
-                        model.reset_weights()
-                        print("\n[Reset] Weights re-initialized in-place — restarting from Epoch 0.", flush=True)
-                        restarted = True
-                        break
-
-                    ctf_prog = min(1.0, global_step / ctf_steps)
-                    if use_ctf and not ctf_done:
-                        active_lvls = orig_model.set_coarse_to_fine_progress(ctf_prog)
-                        if ctf_prog >= 1.0:
-                            ctf_done = True
-
-                    optimizer.zero_grad(set_to_none=True)
-                    ray_o = batch["ray_o"]
-                    ray_d = batch["ray_d"]
-                    hit_range = batch["hit_range"]
-                    hit_mask = batch["hit_mask"]
-
-                    # Online visibility tracking (sync-free; dataset is fixed so Epoch 0 covers all rays)
-                    if epoch == 0:
-                        vis_grid.update_batch(ray_o, ray_d, hit_range, hit_mask)
-                        if (
-                            args.model == "hash"
-                            and orig_model.knot_mode == "udf"
-                            and args.udf_online
-                            and orig_model.udf_grid is not None
-                        ):
-                            do_rebuild = ((global_step % 8) == 0) or (global_step == steps_per_epoch - 1)
-                            orig_model.udf_grid.update_from_batch(
-                                ray_o, ray_d, hit_range, hit_mask, rebuild=do_rebuild
-                            )
-
-                    if args.origin_slide:
-                        ray_o, hit_range, _ = vectorized_gpu_origin_slide(
-                            ray_o=ray_o,
-                            ray_d=ray_d,
-                            hit_ranges=hit_range,
-                            hit_masks=hit_mask,
-                        )
-
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                        if args.model == "hash" and orig_model.knot_mode == "udf" and args.hit_refine_knots > 0:
-                            _, _, round_outputs, p_hit = model(
-                                ray_o, ray_d,
-                                hit_range=hit_range, hit_mask=hit_mask,
-                                hit_refine_knots=args.hit_refine_knots,
-                            )
-                        else:
-                            _, _, round_outputs, p_hit = model(ray_o, ray_d)
-
-                    if args.model == "hash":
-                        loss = hash_loss_fn(
-                            round_outputs=round_outputs,
-                            hit_range=hit_range,
-                            p_hit=p_hit,
-                            hit_mask=hit_mask,
-                            lambda_raydrop=args.lambda_raydrop,
-                            lambda_sky_cdf=args.lambda_sky_cdf,
-                            s_max=args.s_max,
-                            unified_crps=not args.no_unified_crps,
-                        )
-                        if (global_step % orig_model.reg_every) == 0:
-                            reg_scale = float(orig_model.reg_every)
-                            if orig_model.lambda_curv > 0.0:
-                                curv_eps = orig_model.curv_eps_start + ctf_prog * (
-                                    orig_model.curv_eps_end - orig_model.curv_eps_start
-                                )
-                                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                                    loss_curv = curv_loss_fn(
-                                        model=orig_model,
-                                        ray_o=ray_o,
-                                        ray_d=ray_d,
-                                        hit_range=hit_range,
-                                        hit_mask=hit_mask,
-                                        num_samples=orig_model.curv_samples,
-                                        eps=curv_eps,
-                                        s_max=args.s_max,
-                                    )
-                                loss = loss + (reg_scale * orig_model.lambda_curv) * loss_curv
-                            if orig_model.lambda_hash_l2 > 0.0:
-                                loss = loss + (reg_scale * orig_model.lambda_hash_l2) * orig_model.fine_hash_l2_loss()
-                    else:
-                        loss, _ = sck_loss_fn(
-                            round_outputs=round_outputs,
-                            hit_range=hit_range,
-                            p_hit=p_hit,
-                            hit_mask=hit_mask,
-                            lambda_raydrop=args.lambda_raydrop,
-                            s_max=args.s_max,
-                            return_metrics=False,
-                        )
-
-                    loss.backward()
-                    if args.model == "hash" and mlp_params:
-                        torch.nn.utils.clip_grad_norm_(mlp_params, 5.0)
-                    optimizer.step()
-                    if scheduler is not None:
-                        scheduler.step()
-
-                    loss_det = loss.detach()
-                    epoch_loss_gpu += loss_det
-                    window_loss_gpu += loss_det
-                    window_batches += 1
-                    window_rays += ray_o.shape[0]
-                    global_step += 1
-
-                    if global_step % vis_every_steps == 0 or state.rerender_event.is_set():
-                        state.rerender_event.clear()
-                        if device.type == "cuda":
-                            torch.cuda.synchronize()
-                        now = time.perf_counter()
-                        last_rps = window_rays / max(now - window_t0, 1e-6)
-                        last_loss = (window_loss_gpu / max(1, window_batches)).item()
-                        push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Training")
-
-                        if device.type == "cuda":
-                            torch.cuda.synchronize()
-                        window_t0 = time.perf_counter()
-                        window_rays = 0
-                        window_loss_gpu.zero_()
-                        window_batches = 0
-
-                if restarted:
-                    break
-
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                ep_time = time.perf_counter() - epoch_t0
-                ep_loss = (epoch_loss_gpu / steps_per_epoch).item()
-                ep_rps = dataloader.N / max(ep_time, 1e-6)
-                last_loss = ep_loss
-                last_rps = ep_rps
-                lvl_str = f" | lvls {active_lvls:.1f}/{orig_model.hash_grid.n_levels}" if use_ctf else ""
+                orig_m = getattr(model, "_orig_mod", model)
+                mode, model_cfg, submap_grid_cfg = extract_model_config(orig_m)
+                with state.lock:
+                    r_pos = list(state.render_pos)
+                    r_emin = float(state.render_elev_min)
+                    r_emax = float(state.render_elev_max)
+                    r_ch = int(state.render_channels)
+                    l_hist = list(state.loss_history)
+                bundle: Dict[str, Any] = {
+                    "format": LEARNED_MAP_FORMAT,
+                    "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "mode": mode,
+                    "data_dir": str(data_dir),
+                    "s_max": float(args.s_max),
+                    "mesh_bbox_min": [float(v) for v in mesh_bbox_min],
+                    "mesh_bbox_max": [float(v) for v in mesh_bbox_max],
+                    "render_pos": r_pos,
+                    "render_elev_min": r_emin,
+                    "render_elev_max": r_emax,
+                    "render_channels": r_ch,
+                    "epoch_float": float(epoch_float_now),
+                    "total_epochs": int(total_epochs_now),
+                    "global_step": int(global_step_now),
+                    "last_loss": float(last_loss_now) if np.isfinite(last_loss_now) else None,
+                    "loss_history": l_hist,
+                    "model_config": model_cfg,
+                    "submap_grid_config": submap_grid_cfg,
+                    "model_state_dict": {k: v.detach().cpu() for k, v in orig_m.state_dict().items()},
+                    "vis_grid": serialize_vis_grid(vis_grid),
+                    "freeze_decoder": bool(args.freeze_decoder),
+                }
+                out_path = resolve_save_map_path(req.get("name", ""), state.maps_dir)
+                atomic_torch_save(bundle, out_path)
+                size_mb = out_path.stat().st_size / 1e6
                 print(
-                    f"Epoch [{epoch + 1:02d}/{args.epochs:02d}] - "
-                    f"Loss: {ep_loss:.6f} | {ep_time:.2f}s ({ep_rps:,.0f} rays/s){lvl_str}",
+                    f"[Save Map] Saved {mode} map (ep {epoch_float_now:.2f}) -> {out_path} ({size_mb:.2f} MB)",
                     flush=True,
                 )
+                state.finish_map_io_request({
+                    "ok": True,
+                    "path": str(out_path),
+                    "name": out_path.name,
+                    "size_mb": round(size_mb, 2),
+                    "mode": mode,
+                })
+                return "saved"
 
-            if restarted:
-                continue
+            if op == "load":
+                raw_path = str(req.get("path", "")).strip()
+                load_path = Path(raw_path)
+                if not load_path.is_file():
+                    cand = state.maps_dir / load_path
+                    if cand.is_file():
+                        load_path = cand
+                if not load_path.is_file():
+                    state.finish_map_io_request({"ok": False, "error": f"File not found: {raw_path}"})
+                    return None
 
-            push_render(
-                global_step / steps_per_epoch,
-                global_step,
-                last_loss,
-                last_rps,
-                "Complete",
-                append_loss=False,
-            )
-            if args.save_checkpoint:
-                orig = getattr(model, "_orig_mod", model)
-                ckpt_path = Path(args.save_checkpoint)
-                ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(orig.state_dict(), ckpt_path)
-                print(f"Saved model weights -> {ckpt_path}", flush=True)
-            if args.save_decoder and args.model == "hash":
-                orig = getattr(model, "_orig_mod", model)
-                dec_path = Path(args.save_decoder)
-                dec_path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(orig.get_decoder_state(), dec_path)
-                dec_kb = dec_path.stat().st_size / 1024.0
-                print(f"Saved portable MLP decoder ({dec_kb:.1f} KB) -> {dec_path}", flush=True)
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                ckpt = torch.load(load_path, map_location="cpu", weights_only=False)
+                is_full = isinstance(ckpt, dict) and ckpt.get("format") == LEARNED_MAP_FORMAT
 
-            if args.exit_on_finish:
-                break
+                if is_full:
+                    b_mode = str(ckpt.get("mode", "hash"))
+                    if b_mode == "submap-legacy":
+                        state.finish_map_io_request({
+                            "ok": False,
+                            "error": f"'{load_path.name}' is a legacy submap file; launch with: ./train_live.py --load-map {load_path}",
+                        })
+                        return None
 
-            print(f"Training complete! Viewer still live at {url} (press R in browser to retrain, Ctrl+C to exit).", flush=True)
+                    new_model, new_kfs = build_model_from_map_bundle(ckpt, device=device)
+                    model = new_model
+                    orig_model = new_model
+                    ray_submap_kfs = new_kfs
+                    args.submap = (b_mode == "ray-submap")
+                    args.model = "fourier" if b_mode == "fourier" else "hash"
+                    args.freeze_decoder = bool(ckpt.get("freeze_decoder", False))
+                    args.s_max = float(orig_model.s_max)
+
+                    saved_dir_str = ckpt.get("data_dir")
+                    data_dir_changed = False
+                    if saved_dir_str:
+                        cand_dir = Path(saved_dir_str)
+                        if cand_dir.is_dir() and cand_dir.resolve() != data_dir.resolve():
+                            data_dir = cand_dir
+                            rays_o, rays_d, hit_ranges, hit_masks, scene_cfg, train_sensor = load_training_data(data_dir)
+                            dataloader = GPURayBatcher(
+                                rays_o=rays_o,
+                                rays_d=rays_d,
+                                hit_ranges=hit_ranges,
+                                hit_masks=hit_masks,
+                                batch_size=args.batch_size,
+                                shuffle=True,
+                                drop_last=True,
+                                device=device,
+                            )
+                            steps_per_epoch = max(1, len(dataloader))
+                            vis_every_steps = max(1, int(round(args.vis_every * steps_per_epoch)))
+                            mesh_library = load_mesh_library(scene_cfg)
+                            data_dir_changed = True
+
+                    if ckpt.get("mesh_bbox_min") is not None and ckpt.get("mesh_bbox_max") is not None:
+                        mesh_bbox_min = tuple(float(v) for v in ckpt["mesh_bbox_min"])
+                        mesh_bbox_max = tuple(float(v) for v in ckpt["mesh_bbox_max"])
+                    else:
+                        mesh_bbox_min, mesh_bbox_max = compute_scene_bbox(scene_cfg, args.s_max)
+
+                    if data_dir_changed and ckpt.get("render_pos") is not None:
+                        new_rpos = [float(v) for v in ckpt["render_pos"]]
+                        args.render_pos = new_rpos
+                        with state.lock:
+                            state.render_pos = list(new_rpos)
+                            state.render_z_const = float(new_rpos[2])
+                        state.sensor_dirty_event.set()
+
+                    mesh_chunks, mesh_ncx, mesh_ncy = compute_mesh_chunks(
+                        mesh_bbox_min, mesh_bbox_max, args.mesh_chunk_size
+                    )
+                    chunk_lookup = {(c["cx"], c["cy"]): c for c in mesh_chunks}
+                    kf_probe_rays_o, kf_probe_rays_d = build_knotflow_probe_rays(
+                        bbox_min=mesh_bbox_min,
+                        bbox_max=mesh_bbox_max,
+                        render_pos=args.render_pos,
+                        device=device,
+                    )
+                    traj_poses_now = ray_submap_kfs if (args.submap and ray_submap_kfs) else load_trajectory_poses(data_dir, rays_o)
+                    mesh_kf_xy = [
+                        (float(T_p[0, 3].item()), float(T_p[1, 3].item())) for T_p in traj_poses_now
+                    ]
+
+                    vis_grid = restore_vis_grid(
+                        vis_data=ckpt.get("vis_grid"),
+                        fallback_bbox_min=mesh_bbox_min,
+                        fallback_bbox_max=mesh_bbox_max,
+                        fallback_s_max=args.s_max,
+                        device=device,
+                    )
+                    if not bool(vis_grid.grid.any().item()):
+                        for b_vis in dataloader:
+                            vis_grid.update_batch(b_vis["ray_o"], b_vis["ray_d"], b_vis["hit_range"], b_vis["hit_mask"])
+
+                    new_raw_blob = build_raw_train_scans_blob(
+                        data_dir=data_dir,
+                        rays_o=rays_o,
+                        rays_d=rays_d,
+                        hit_ranges=hit_ranges,
+                        hit_masks=hit_masks,
+                        scene_cfg=scene_cfg,
+                        keyframe_poses=(ray_submap_kfs if args.submap else None),
+                    )
+                    state.update_scene(_build_scene_payload(), raw_scans_blob=new_raw_blob, update_raw_scans=True)
+
+                    loaded_epoch_float = float(ckpt.get("epoch_float", args.epochs))
+                    loaded_total_epochs = int(ckpt.get("total_epochs", max(1, int(round(loaded_epoch_float)) or args.epochs)))
+                    loaded_global_step = max(1, int(ckpt.get("global_step", max(1, int(round(loaded_epoch_float * steps_per_epoch))))))
+                    raw_ll = ckpt.get("last_loss", None)
+                    loaded_last_loss = float(raw_ll) if raw_ll is not None else float("nan")
+                    loaded_loss_history = [float(x) for x in (ckpt.get("loss_history") or [])]
+                    mode_tag = b_mode
+                else:
+                    # Raw state_dict fallback (e.g., --save-checkpoint output)
+                    orig_m = getattr(model, "_orig_mod", model)
+                    orig_m.load_state_dict(ckpt)
+                    orig_m.eval()
+                    if not bool(vis_grid.grid.any().item()):
+                        for b_vis in dataloader:
+                            vis_grid.update_batch(b_vis["ray_o"], b_vis["ray_d"], b_vis["hit_range"], b_vis["hit_mask"])
+                    loaded_epoch_float = float(args.epochs)
+                    loaded_total_epochs = int(args.epochs)
+                    loaded_global_step = max(1, args.epochs * steps_per_epoch)
+                    loaded_last_loss = float("nan")
+                    loaded_loss_history = []
+                    mode_tag = "ray-submap" if args.submap else args.model
+
+                total_train_steps = max(1, args.epochs * steps_per_epoch)
+                use_ctf = (args.model == "hash") and orig_model.coarse_to_fine
+                ctf_steps = max(1.0, float(orig_model.ctf_end_frac) * total_train_steps) if args.model == "hash" else 1.0
+
+                chunk_vol_cache.clear()
+                chunk_mesh_cache.clear()
+                with state.lock:
+                    state.loss_history = list(loaded_loss_history)
+                state.pause_event.clear()
+                state.mesh_dirty_event.clear()
+                state.unobs_dirty_event.clear()
+                state.rerender_event.set()
+                print(
+                    f"[Load Map] Loaded {mode_tag} map <- {load_path} (ep {loaded_epoch_float:.2f}, data='{data_dir}')",
+                    flush=True,
+                )
+                state.finish_map_io_request({
+                    "ok": True,
+                    "path": str(load_path),
+                    "name": load_path.name,
+                    "mode": mode_tag,
+                    "epoch_float": loaded_epoch_float,
+                    "data_dir": str(data_dir),
+                })
+                return "loaded"
+
+            state.finish_map_io_request({"ok": False, "error": f"Unknown map I/O op: {op!r}"})
+            return None
+        except Exception as exc:
+            print(f"[Map I/O Error] {op}: {exc}", flush=True)
+            state.finish_map_io_request({"ok": False, "error": str(exc)})
+            return None
+
+    try:
+        while not state.stop_event.is_set():
+            restarted = False
+            if loaded_start:
+                global_step = loaded_global_step
+                last_loss = loaded_last_loss
+                last_rps = 0.0
+                view_epoch_float = loaded_epoch_float
+                view_total_epochs = loaded_total_epochs
+                view_status = "Loaded"
+                with state.lock:
+                    state.loss_history = list(loaded_loss_history)
+                chunk_vol_cache.clear()
+                chunk_mesh_cache.clear()
+                state.rerender_event.clear()
+                push_render(
+                    view_epoch_float,
+                    global_step,
+                    last_loss,
+                    0.0,
+                    view_status,
+                    append_loss=False,
+                    total_epochs_override=view_total_epochs,
+                )
+                print(
+                    f"Loaded map ready! Viewer live at {url} (press R in browser to retrain from scratch, Ctrl+C to exit).",
+                    flush=True,
+                )
+            else:
+                optimizer, scheduler, mlp_params = make_optimizer_and_scheduler(
+                    model, args, device, total_steps=total_train_steps
+                )
+                global_step = 0
+                ctf_done = False
+                last_loss = float("nan")
+                last_rps = 0.0
+                active_lvls = float(orig_model.hash_grid.n_levels) if args.model == "hash" else 0.0
+
+                with state.lock:
+                    state.loss_history.clear()
+                vis_grid.reset()
+                if args.model == "hash":
+                    if orig_model.knot_mode == "udf" and args.udf_online and orig_model.udf_grid is not None:
+                        orig_model.udf_grid.clear()
+                    if use_ctf:
+                        active_lvls = orig_model.set_coarse_to_fine_progress(0.0)
+                    else:
+                        orig_model.hash_grid.set_active_levels(orig_model.hash_grid.n_levels)
+                chunk_vol_cache.clear()
+                chunk_mesh_cache.clear()
+                push_render(0.0, 0, float("nan"), 0.0, "Untrained", append_loss=False)
+
+                loaded_mid_run = False
+                for epoch in range(args.epochs):
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    epoch_t0 = time.perf_counter()
+                    window_t0 = epoch_t0
+                    window_rays = 0
+                    window_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                    window_batches = 0
+                    epoch_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+
+                    model.train()
+                    for batch in dataloader:
+                        if state.map_io_event.is_set():
+                            io_res = handle_map_io(global_step / steps_per_epoch, args.epochs, global_step, last_loss)
+                            if io_res == "loaded":
+                                loaded_start = True
+                                loaded_mid_run = True
+                                break
+                            model.train()
+
+                        if state.reset_event.is_set():
+                            state.reset_event.clear()
+                            state.pause_event.clear()
+                            orig_model.reset_weights()
+                            print("\n[Reset] Weights re-initialized in-place — restarting from Epoch 0.", flush=True)
+                            restarted = True
+                            break
+
+                        while state.pause_event.is_set():
+                            if state.map_io_event.is_set():
+                                io_res = handle_map_io(global_step / steps_per_epoch, args.epochs, global_step, last_loss)
+                                if io_res == "loaded":
+                                    loaded_start = True
+                                    loaded_mid_run = True
+                                    break
+                            if state.reset_event.is_set():
+                                break
+                            if state.rerender_event.is_set():
+                                state.rerender_event.clear()
+                                push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Paused", append_loss=False)
+                            time.sleep(0.05)
+
+                        if loaded_mid_run:
+                            break
+
+                        if state.reset_event.is_set():
+                            state.reset_event.clear()
+                            state.pause_event.clear()
+                            orig_model.reset_weights()
+                            print("\n[Reset] Weights re-initialized in-place — restarting from Epoch 0.", flush=True)
+                            restarted = True
+                            break
+
+                        ctf_prog = min(1.0, global_step / ctf_steps)
+                        if use_ctf and not ctf_done:
+                            active_lvls = orig_model.set_coarse_to_fine_progress(ctf_prog)
+                            if ctf_prog >= 1.0:
+                                ctf_done = True
+
+                        optimizer.zero_grad(set_to_none=True)
+                        ray_o = batch["ray_o"]
+                        ray_d = batch["ray_d"]
+                        hit_range = batch["hit_range"]
+                        hit_mask = batch["hit_mask"]
+
+                        # Online visibility tracking (sync-free; dataset is fixed so Epoch 0 covers all rays)
+                        if epoch == 0:
+                            vis_grid.update_batch(ray_o, ray_d, hit_range, hit_mask)
+                            if (
+                                args.model == "hash"
+                                and orig_model.knot_mode == "udf"
+                                and args.udf_online
+                                and orig_model.udf_grid is not None
+                            ):
+                                do_rebuild = ((global_step % 8) == 0) or (global_step == steps_per_epoch - 1)
+                                orig_model.udf_grid.update_from_batch(
+                                    ray_o, ray_d, hit_range, hit_mask, rebuild=do_rebuild
+                                )
+
+                        if args.origin_slide:
+                            ray_o, hit_range, _ = vectorized_gpu_origin_slide(
+                                ray_o=ray_o,
+                                ray_d=ray_d,
+                                hit_ranges=hit_range,
+                                hit_masks=hit_mask,
+                            )
+
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                            if args.model == "hash" and orig_model.knot_mode == "udf" and args.hit_refine_knots > 0:
+                                _, _, round_outputs, p_hit = model(
+                                    ray_o, ray_d,
+                                    hit_range=hit_range, hit_mask=hit_mask,
+                                    hit_refine_knots=args.hit_refine_knots,
+                                )
+                            else:
+                                _, _, round_outputs, p_hit = model(ray_o, ray_d)
+
+                        if args.model == "hash":
+                            loss = hash_loss_fn(
+                                round_outputs=round_outputs,
+                                hit_range=hit_range,
+                                p_hit=p_hit,
+                                hit_mask=hit_mask,
+                                lambda_raydrop=args.lambda_raydrop,
+                                lambda_sky_cdf=args.lambda_sky_cdf,
+                                s_max=args.s_max,
+                                unified_crps=not args.no_unified_crps,
+                            )
+                            if (global_step % orig_model.reg_every) == 0:
+                                reg_scale = float(orig_model.reg_every)
+                                if orig_model.lambda_curv > 0.0:
+                                    curv_eps = orig_model.curv_eps_start + ctf_prog * (
+                                        orig_model.curv_eps_end - orig_model.curv_eps_start
+                                    )
+                                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                        loss_curv = curv_loss_fn(
+                                            model=orig_model,
+                                            ray_o=ray_o,
+                                            ray_d=ray_d,
+                                            hit_range=hit_range,
+                                            hit_mask=hit_mask,
+                                            num_samples=orig_model.curv_samples,
+                                            eps=curv_eps,
+                                            s_max=args.s_max,
+                                        )
+                                    loss = loss + (reg_scale * orig_model.lambda_curv) * loss_curv
+                                if orig_model.lambda_hash_l2 > 0.0:
+                                    loss = loss + (reg_scale * orig_model.lambda_hash_l2) * orig_model.fine_hash_l2_loss()
+                        else:
+                            loss, _ = sck_loss_fn(
+                                round_outputs=round_outputs,
+                                hit_range=hit_range,
+                                p_hit=p_hit,
+                                hit_mask=hit_mask,
+                                lambda_raydrop=args.lambda_raydrop,
+                                s_max=args.s_max,
+                                return_metrics=False,
+                            )
+
+                        loss.backward()
+                        if args.model == "hash" and mlp_params:
+                            torch.nn.utils.clip_grad_norm_(mlp_params, 5.0)
+                        optimizer.step()
+                        if scheduler is not None:
+                            scheduler.step()
+
+                        loss_det = loss.detach()
+                        epoch_loss_gpu += loss_det
+                        window_loss_gpu += loss_det
+                        window_batches += 1
+                        window_rays += ray_o.shape[0]
+                        global_step += 1
+
+                        if global_step % vis_every_steps == 0 or state.rerender_event.is_set():
+                            state.rerender_event.clear()
+                            if device.type == "cuda":
+                                torch.cuda.synchronize()
+                            now = time.perf_counter()
+                            last_rps = window_rays / max(now - window_t0, 1e-6)
+                            last_loss = (window_loss_gpu / max(1, window_batches)).item()
+                            push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Training")
+
+                            if device.type == "cuda":
+                                torch.cuda.synchronize()
+                            window_t0 = time.perf_counter()
+                            window_rays = 0
+                            window_loss_gpu.zero_()
+                            window_batches = 0
+
+                    if restarted or loaded_mid_run:
+                        break
+
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    ep_time = time.perf_counter() - epoch_t0
+                    ep_loss = (epoch_loss_gpu / steps_per_epoch).item()
+                    ep_rps = dataloader.N / max(ep_time, 1e-6)
+                    last_loss = ep_loss
+                    last_rps = ep_rps
+                    lvl_str = f" | lvls {active_lvls:.1f}/{orig_model.hash_grid.n_levels}" if use_ctf else ""
+                    print(
+                        f"Epoch [{epoch + 1:02d}/{args.epochs:02d}] - "
+                        f"Loss: {ep_loss:.6f} | {ep_time:.2f}s ({ep_rps:,.0f} rays/s){lvl_str}",
+                        flush=True,
+                    )
+
+                if restarted or loaded_mid_run:
+                    continue
+
+                view_epoch_float = global_step / steps_per_epoch
+                view_total_epochs = int(args.epochs)
+                view_status = "Complete"
+                push_render(
+                    view_epoch_float,
+                    global_step,
+                    last_loss,
+                    last_rps,
+                    view_status,
+                    append_loss=False,
+                    total_epochs_override=view_total_epochs,
+                )
+                if args.save_checkpoint:
+                    orig = getattr(model, "_orig_mod", model)
+                    ckpt_path = Path(args.save_checkpoint)
+                    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save(orig.state_dict(), ckpt_path)
+                    print(f"Saved model weights -> {ckpt_path}", flush=True)
+                if args.save_decoder and args.model == "hash":
+                    orig = getattr(model, "_orig_mod", model)
+                    dec_path = Path(args.save_decoder)
+                    dec_path.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save(orig.get_decoder_state(), dec_path)
+                    dec_kb = dec_path.stat().st_size / 1024.0
+                    print(f"Saved portable MLP decoder ({dec_kb:.1f} KB) -> {dec_path}", flush=True)
+
+                if args.exit_on_finish:
+                    break
+
+                print(f"Training complete! Viewer still live at {url} (press R in browser to retrain, Ctrl+C to exit).", flush=True)
+
             while not state.stop_event.is_set():
+                if state.map_io_event.is_set():
+                    io_res = handle_map_io(view_epoch_float, view_total_epochs, global_step, last_loss)
+                    if io_res == "loaded":
+                        loaded_start = True
+                        global_step = loaded_global_step
+                        last_loss = loaded_last_loss
+                        last_rps = 0.0
+                        view_epoch_float = loaded_epoch_float
+                        view_total_epochs = loaded_total_epochs
+                        view_status = "Loaded"
+                        continue
                 if state.reset_event.is_set():
                     state.reset_event.clear()
                     state.pause_event.clear()
-                    model.reset_weights()
+                    loaded_start = False
+                    orig_model.reset_weights()
                     print("\n[Reset] Weights re-initialized in-place — restarting from Epoch 0.", flush=True)
                     break
                 if state.rerender_event.is_set():
                     state.rerender_event.clear()
-                    push_render(global_step / steps_per_epoch, global_step, last_loss, last_rps, "Complete", append_loss=False)
-                time.sleep(0.1)
+                    push_render(
+                        view_epoch_float,
+                        global_step,
+                        last_loss,
+                        last_rps,
+                        view_status,
+                        append_loss=False,
+                        total_epochs_override=view_total_epochs,
+                    )
+                time.sleep(0.05)
 
     except KeyboardInterrupt:
         print("\nShutting down live viewer...", flush=True)
