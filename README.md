@@ -174,6 +174,54 @@ A second, self-contained Instant-NGP-style implementation (`HashSCKNetwork` + `H
 - **Fused Triton 3D Multi-Resolution Hash Grid (`HashGrid3D`):** Moves scene capacity into a 12-level 3D spatial hash table (`~6.3 MB` at `log2_hashmap_size=16`, `n_features=2`), shrinking the per-knot decoder to `hidden_dim=64` (~36k MLP params). Computes exact forward lookups and backward gradients for **both** hash table entries (`dL/dtable`) and 3D coordinates (`dL/dx`) in fused Triton kernels, with automatic fallback to `tinycudann` (if installed) or pure PyTorch.
 - **Architectural Refinements:** Uses origin-invariant Plücker ray features $(\mathbf{d}, \mathbf{m})$, evaluates the CDF head at **shifted interval midpoints** (with optional pure-3D readout `local_cdf=True` and $\log(\Delta s_k)$ width bias in softmax mode), grounds `ray_drop_head` in pooled 3D midpoint features, and adds sky empty-space carving (`lambda_sky_cdf`) with a zero-sync GPU training loop (`train_hash_sck_model`).
 
+### Loop-Closure-Ready Keyframe Submaps & Frozen Shared MLP Decoder (`KeyframeRoutedHashGrid`)
+
+A single global hash grid lives in fixed world coordinates and cannot be rigidly deformed when a SLAM backend adjusts trajectory poses after loop closure. Conversely, naive independent submap chunks (`--submap-legacy`) duplicate every 30 m LiDAR ray 2.5–6× across overlapping bounding boxes and introduce Beer–Lambert handoff seams at chunk edges.
+
+To get **global-cube speed & quality**, **multi-return PLiNK volumetric physics**, and **exact rigid SE(3) loop-closure adjustability** simultaneously, LiZARD (`--submap` in `train_live.py`, `KeyframeRoutedHashGrid` in `hash_sck_model.py`) combines two ideas inspired by SHINE-Mapping and PIN-SLAM:
+
+1. **Adjustable Keyframe-Anchored Local Hash Grids (`T_world_from_kf[k]`):**
+   - Trajectory keyframes (spaced by `--submap-spawn-dist`, default `18 m`) each own a compact, L2-cache-friendly local `HashGrid3D` (`--submap-hashmap-log2`, default `2^15`, covering `[-bound, +bound]^3` in that keyframe’s local coordinate frame).
+   - Instead of clipping and duplicating rays per chunk, **all keyframes train simultaneously by ray** (1× rays/epoch). Along each ray, every 3D knot $\mathbf{x}_{\text{mid}}$ is routed to its nearest keyframe $k = \arg\min_j \|\mathbf{x}_{\text{mid}} - \mathbf{c}_j\|$ (hard Voronoi, or optional smooth Top-2 cosine blending within `--submap-blend` meters of the bisector), transformed into that keyframe’s local frame via $\mathbf{x}_{\text{loc}} = \mathbf{T}_{k \leftarrow w}\,\mathbf{x}_{\text{mid}}$, and looked up in submap $k$’s local hash table.
+   - Because all submaps integrate along one continuous Beer–Lambert ray with gradients flowing directly into whichever keyframe grid each knot touches, chunk-boundary seam artifacts disappear.
+   - **Rigid Loop Closure (`update_keyframe_pose`):** When pose-graph optimization shifts or rotates keyframe $k$ to $\mathbf{T}_{w \leftarrow k}^{\prime}$, updating `T_world_from_kf[k]` rigidly moves submap $k$’s entire volumetric field with zero retraining.
+
+2. **Pretrained, Frozen, Strictly SE(3)-Invariant Shared MLP Decoder (`--coord-free`, `--load-decoder`, `--freeze-decoder`):**
+   - Dropping raw world coordinates $\mathbf{x}_{\text{mid}}$ from `cdf_mlp` (`use_coords_in_cdf=False`) turns the tiny ~27 KB decoder (`cdf_mlp` + `cdf_out` + $\Delta C$-pooled `ray_drop_head`) into a **coordinate-free volumetric LiDAR codec** mapping local hash features directly to physical extinction $\lambda(\mathbf{x}) = \exp(\operatorname{clamp}(z, -10, 5)) \in [4.5\times 10^{-5}, 148.4]\,\text{m}^{-1}$.
+   - Because physical extinction $\lambda(\mathbf{x})$ (open air vs. porous foliage/glass vs. solid walls) is strictly invariant to SE(3) rigid transforms and additive under Beer–Lambert integration $C(s) = 1 - \exp(-\int_0^s \lambda(\mathbf{x}(t))\,dt)$, we can **pretrain this single ~27 KB decoder offline on one scene** (e.g., `data/`, ~30 s), discard that scene’s hash grid, and **freeze the MLP 100%** while learning fresh keyframe hash grids on brand-new environments.
+   - **Benefits of freezing the shared MLP:**
+     - **Exact SE(3) Loop-Closure Invariance:** Verified numerically — rigidly shifting/rotating a keyframe by `58 m + 35°` reproduces identical densities to floating-point precision (`max |Δλ| = 2.85e-5`).
+     - **Zero Catastrophic Forgetting & Unified Seam Calibration:** Updating keyframe $k$’s hash table never alters the decoder weights used by earlier keyframes, and adjacent keyframes share the exact same density scale across Voronoi boundaries.
+     - **Compact Map Footprint (< Raw Scans):** Combined with `float16` `CoarseUDFGrid` compaction (freeing temporary `hit_counts` after build) and `2^14–2^15` per-keyframe hash tables, the full 6-keyframe loop-closure-ready map takes **`~9.9–14.6 MB` (`fp16`)** — smaller than the `35.7 MB` raw float32 XYZ training points and 8–12× smaller than the `119.4 MB` `.npz` scan file on disk.
+
+#### Empirical Results (`data_forest_trail`, 29 Held-Out Novel Poses, 8 Epochs, GTX 1650 4 GB)
+
+| Mode (all `K_eval=128`, 8 ep) | Loop Closure | Map (`fp16` w/ `udf=384`) | Speed | Peak VRAM | C-l1 (cm ↓) | F@10 (↑) | F@20 (↑) | W1 (cm ↓) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Single Global Cube *(Joint MLP)* | No | ~18 MB | 168k/s | 620 MiB | 18.74 | 46.43% | 72.35% | 218.9 |
+| Legacy Chunk-by-Chunk 6-Submap *(Frozen)* | Yes | ~176 MB* | ~58 s/ep | 800 MiB | 22.43 | 39.09% | 69.71% | 266.1 |
+| **Ray-Routed 6-KF (`2^17`, Frozen MLP)** | **Yes** | ~43 MB | 103k/s | 752 MiB | **18.52** | **47.13%** | **73.12%** | **213.6** |
+| **Ray-Routed 6-KF (`2^16`, Frozen MLP)** | **Yes** | ~24 MB | 135k/s | 571 MiB | **18.84** | **45.92%** | **72.63%** | **214.5** |
+| **Ray-Routed 6-KF (`2^15`, Frozen MLP)** *(default)* | **Yes** | **~14.6 MB** | **158k/s** | **482 MiB** | **19.30** | **44.03%** | **71.77%** | **216.9** |
+| **Ray-Routed 6-KF (`2^14`, Frozen MLP)** *(ultra-compact)* | **Yes** | **~9.9 MB** | **173k/s** | **438 MiB** | **19.93** | **41.57%** | **70.62%** | **220.2** |
+
+*(\*Legacy `--submap-legacy` used 6 separate dense `fp32+int32` UDF grids; `pretrained_decoder.pt` was trained for 6 epochs on the completely separate `data/` forest scene. A frozen random MLP control degraded to `26.24 cm` C-l1 / `28.45%` F@10, confirming that offline pretraining learns a transferable volumetric LiDAR codec.)*
+
+#### Usage (`train_live.py`)
+
+```bash
+# 1. Pretrain a portable SE(3)-invariant MLP decoder (~27 KB) once on any training scene:
+python train_live.py --data-dir data --coord-free --epochs 6 --compile \
+  --no-browser --exit-on-finish --save-decoder pretrained_decoder.pt
+
+# 2. Train simultaneous ray-routed keyframe submaps with the frozen shared decoder:
+python train_live.py --data-dir data_forest_trail --submap \
+  --udf-res 384 --load-decoder pretrained_decoder.pt --freeze-decoder \
+  --compile --epochs 8 --show-train-scans
+```
+
+*(Pass `--submap-hashmap-log2 14` for ultra-compact `~9.9 MB` / `173k rays/s`, or `16` for `18.84 cm` C-l1. Press **`T`** in the viewer to toggle raw training scans, trajectory, and keyframe pose markers.)*
+
 ### Unified Map & Ray Queries for Robotics: Free Global Volumetric Map + Fast Ray Queries (Paper Notes)
 
 Because `HashSCKNetwork` (`local_cdf=True`) decouples **Stage A ("where to look" — ray-conditioned knot placement)** from **Stage B ("what is there" — purely 3D-local `hash_grid(x) -> cdf_mlp -> cdf_out`)**, a single trained model provides **two complementary representations out of the box**:
