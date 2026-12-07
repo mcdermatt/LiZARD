@@ -752,6 +752,8 @@ class GPURayBatcher:
         hit_ranges: Optional[Union[np.ndarray, torch.Tensor]] = None,
         hit_masks: Optional[Union[np.ndarray, torch.Tensor]] = None,
         gt_cdfs: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        hit_colors: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        color_masks: Optional[Union[np.ndarray, torch.Tensor]] = None,
         batch_size: int = 1024,
         shuffle: bool = True,
         drop_last: bool = False,
@@ -776,6 +778,16 @@ class GPURayBatcher:
         self.gt_cdfs = (
             torch.as_tensor(gt_cdfs, dtype=torch.float32, device=self.device)
             if gt_cdfs is not None
+            else None
+        )
+        self.hit_colors = (
+            torch.as_tensor(hit_colors, dtype=torch.float32, device=self.device)
+            if hit_colors is not None
+            else None
+        )
+        self.color_masks = (
+            torch.as_tensor(color_masks, dtype=torch.float32, device=self.device)
+            if color_masks is not None
             else None
         )
 
@@ -803,12 +815,20 @@ class GPURayBatcher:
             gt_cdfs = (
                 self.gt_cdfs[perm] if self.gt_cdfs is not None else None
             )
+            hit_colors = (
+                self.hit_colors[perm] if self.hit_colors is not None else None
+            )
+            color_masks = (
+                self.color_masks[perm] if self.color_masks is not None else None
+            )
         else:
             rays_o = self.rays_o
             rays_d = self.rays_d
             hit_ranges = self.hit_ranges
             hit_masks = self.hit_masks
             gt_cdfs = self.gt_cdfs
+            hit_colors = self.hit_colors
+            color_masks = self.color_masks
 
         limit = (self.N // self.batch_size) * self.batch_size if self.drop_last else self.N
         for i in range(0, limit, self.batch_size):
@@ -822,6 +842,10 @@ class GPURayBatcher:
                 batch["hit_mask"] = hit_masks[i : i + self.batch_size]
             if gt_cdfs is not None:
                 batch["gt_cdf"] = gt_cdfs[i : i + self.batch_size]
+            if hit_colors is not None:
+                batch["hit_color"] = hit_colors[i : i + self.batch_size]
+            if color_masks is not None:
+                batch["color_mask"] = color_masks[i : i + self.batch_size]
             yield batch
 
 

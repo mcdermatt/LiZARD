@@ -40,6 +40,7 @@ from generate_training_data import load_scene_from_config
 from hash_sck_model import (
     HashSCKNetwork,
     KeyframeRoutedHashGrid,
+    compute_3d_color_loss,
     compute_3d_curvature_loss,
     compute_hash_sck_loss,
 )
@@ -255,6 +256,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <label for="sel-color">Color by</label>
       <select id="sel-color">
         <option value="range" selected>Range (m)</option>
+        <option value="rgb">Learned Color (RGB)</option>
         <option value="z">Height Z (m)</option>
         <option value="prob">Return Prob (Total)</option>
         <option value="local_prob">Local Return Prob</option>
@@ -861,7 +863,7 @@ mcPorousMesh.visible = false;
 mcPorousMesh.renderOrder = 2;
 scene.add(mcPorousMesh);
 
-let lastMeshVerts = null, lastMeshNorms = null, lastMeshIdx = null, lastMeshRegions = null, lastMeshDensities = null;
+let lastMeshVerts = null, lastMeshNorms = null, lastMeshIdx = null, lastMeshRegions = null, lastMeshDensities = null, lastMeshRgb = null;
 let meshDensityAlpha = true;
 let lastMeshVersion = -1;
 let meshTrisCount = 0;
@@ -958,7 +960,7 @@ const _idQuat = new THREE.Quaternion();
 const _col = new THREE.Color();
 
 // Client-side state
-let lastPts = null, lastNorms = null, lastRanges = null, lastProbs = null, lastLocalProbs = null;
+let lastPts = null, lastNorms = null, lastRanges = null, lastProbs = null, lastLocalProbs = null, lastRgb = null;
 let currentSMax = 15.0;
 let colorMode = 'range';
 let geomMode = 'patches';
@@ -969,7 +971,8 @@ function computePointColors() {
   const n = lastPts ? lastPts.length / 3 : 0;
   const colors = new Float32Array(n * 3);
   let vmin = 0.0, vmax = currentSMax, label = 'Range (m)';
-  if (colorMode === 'z') { vmin = 0.0; vmax = 3.0; label = 'Height Z (m)'; }
+  if (colorMode === 'rgb') { vmin = 0.0; vmax = 1.0; label = lastRgb ? 'Learned Color (RGB)' : 'Range (no RGB head)'; }
+  else if (colorMode === 'z') { vmin = 0.0; vmax = 3.0; label = 'Height Z (m)'; }
   else if (colorMode === 'prob') { vmin = 0.0; vmax = 1.0; label = 'Return Prob (Total)'; }
   else if (colorMode === 'local_prob') { vmin = 0.0; vmax = 1.0; label = 'Local Return Prob (±0.25m)'; }
   else if (colorMode === 'density') { vmin = 0.0; vmax = 1.0; label = '3D Field Density'; }
@@ -978,6 +981,11 @@ function computePointColors() {
   document.getElementById('cbar-min').textContent = vmin.toFixed(1);
   document.getElementById('cbar-mid').textContent = label;
   document.getElementById('cbar-max').textContent = vmax.toFixed(1);
+
+  if (colorMode === 'rgb' && lastRgb && lastRgb.length === n * 3) {
+    colors.set(lastRgb);
+    return colors;
+  }
 
   if (colorMode === 'normal' && lastNorms) {
     for (let i = 0; i < n; i++) {
@@ -1018,7 +1026,8 @@ function rebuildMeshColors() {
   // Update colorbar when in pure mesh mode so density / z / range labels stay accurate
   if (geomMode === 'mesh') {
     let vmin = 0.0, vmax = currentSMax, label = 'Range (m)';
-    if (colorMode === 'z') { vmin = 0.0; vmax = 3.0; label = 'Height Z (m)'; }
+    if (colorMode === 'rgb') { vmin = 0.0; vmax = 1.0; label = lastMeshRgb ? 'Learned Color (RGB)' : 'Range (no RGB head)'; }
+    else if (colorMode === 'z') { vmin = 0.0; vmax = 3.0; label = 'Height Z (m)'; }
     else if (colorMode === 'density' || colorMode === 'prob' || colorMode === 'local_prob') {
       vmin = 0.0; vmax = 1.0; label = '3D Field Density';
     } else if (colorMode === 'normal') { vmin = -1.0; vmax = 1.0; label = 'Normal XYZ -> RGB'; }
@@ -1028,7 +1037,13 @@ function rebuildMeshColors() {
     document.getElementById('cbar-max').textContent = vmax.toFixed(1);
   }
 
-  if (colorMode === 'clump' && lastMeshRegions) {
+  if (colorMode === 'rgb' && lastMeshRgb && lastMeshRgb.length === n * 3) {
+    for (let i = 0; i < n; i++) {
+      colors[i * stride + 0] = Math.max(0, Math.min(1, lastMeshRgb[i * 3 + 0]));
+      colors[i * stride + 1] = Math.max(0, Math.min(1, lastMeshRgb[i * 3 + 1]));
+      colors[i * stride + 2] = Math.max(0, Math.min(1, lastMeshRgb[i * 3 + 2]));
+    }
+  } else if (colorMode === 'clump' && lastMeshRegions) {
     for (let i = 0; i < n; i++) {
       const c = CLUMP_PALETTE[lastMeshRegions[i] % CLUMP_PALETTE.length];
       colors[i * stride + 0] = c[0];
@@ -1473,6 +1488,7 @@ async function pollFrame() {
       const rngs = new Float32Array(buf, offset + n * 24, n);
       const probs = new Float32Array(buf, offset + n * 28, n);
       const localProbs = new Float32Array(buf, offset + n * 32, n);
+      const rgb = meta.has_color ? new Float32Array(buf, offset + n * 36, n * 3) : null;
 
       lastVersion = meta.version;
       currentSMax = meta.s_max || currentSMax;
@@ -1481,6 +1497,7 @@ async function pollFrame() {
       lastRanges = rngs;
       lastProbs = probs;
       lastLocalProbs = localProbs;
+      lastRgb = rgb;
 
       rebuildCloudVisual();
 
@@ -1526,6 +1543,7 @@ async function pollMesh() {
         const regions = new Uint32Array(buf, offset + nv * 24, nv);
         const densities = new Float32Array(buf, offset + nv * 28, nv);
         const indices = new Uint32Array(buf, offset + nv * 32, nt * 3);
+        const meshRgb = meta.has_color ? new Float32Array(buf, offset + nv * 32 + nt * 12, nv * 3) : null;
 
         lastMeshVersion = meta.version;
         meshTrisCount = nt;
@@ -1535,6 +1553,7 @@ async function pollMesh() {
         lastMeshRegions = regions;
         lastMeshDensities = densities;
         lastMeshIdx = indices;
+        lastMeshRgb = meshRgb;
 
         const posAttr = new THREE.BufferAttribute(verts, 3);
         const normAttr = new THREE.BufferAttribute(norms, 3);
@@ -1932,6 +1951,62 @@ def load_training_data(
         )
 
     return rays_o, rays_d, hit_ranges, hit_masks, cfg, sensor
+
+
+def load_training_colors(
+    data_dir: Path,
+    n_rays: int,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Loads optional per-ray RGB colors (N, 3) in [0, 1] and validity masks (N,) from dataset.
+
+    Supports:
+      - `hit_colors` (N, 3) float32 in [0, 1] or uint8 in [0, 255] + optional `color_masks` (N,)
+      - Fallback: `hit_intensities` (N,) percentile-normalized into grayscale RGB (I, I, I)
+    Returns (None, None) when no color or intensity channel is present.
+    """
+    consolidated = data_dir / "training_scans.npz"
+    scans_dir = data_dir / "scans"
+
+    def _normalize_colors(arr: np.ndarray) -> np.ndarray:
+        c = arr.astype(np.float32)
+        if c.ndim == 1:
+            p1, p99 = np.percentile(c, [1.0, 99.0])
+            c = np.clip((c - p1) / max(float(p99 - p1), 1e-6), 0.0, 1.0)
+            c = np.repeat(c[:, None], 3, axis=1)
+        elif c.max() > 1.5:
+            c = np.clip(c / 255.0, 0.0, 1.0)
+        else:
+            c = np.clip(c, 0.0, 1.0)
+        return np.ascontiguousarray(c, dtype=np.float32)
+
+    if consolidated.exists():
+        npz = np.load(consolidated)
+        if "hit_colors" in npz.files and len(npz["hit_colors"]) == n_rays:
+            colors = _normalize_colors(npz["hit_colors"])
+            cmask = (
+                npz["color_masks"].astype(np.float32)
+                if ("color_masks" in npz.files and len(npz["color_masks"]) == n_rays)
+                else None
+            )
+            return colors, cmask
+        if "hit_intensities" in npz.files and len(npz["hit_intensities"]) == n_rays:
+            colors = _normalize_colors(npz["hit_intensities"])
+            return colors, None
+    elif scans_dir.exists() and any(scans_dir.glob("scan_*.npz")):
+        scan_files = sorted(scans_dir.glob("scan_*.npz"))
+        first = np.load(scan_files[0])
+        key = "hit_colors" if "hit_colors" in first.files else ("hit_intensities" if "hit_intensities" in first.files else None)
+        if key is not None:
+            c_parts = [np.load(sf)[key] for sf in scan_files]
+            raw_c = np.concatenate(c_parts, axis=0)
+            if len(raw_c) == n_rays:
+                colors = _normalize_colors(raw_c)
+                if "color_masks" in first.files:
+                    cmask = np.concatenate([np.load(sf)["color_masks"].astype(np.float32) for sf in scan_files], axis=0)
+                else:
+                    cmask = None
+                return colors, cmask
+    return None, None
 
 
 @torch.no_grad()
@@ -2771,6 +2846,35 @@ def eval_mesh_vertex_densities_gpu(
         orig.train()
 
     return peak_density.cpu().numpy().astype(np.float32, copy=False)
+
+
+@torch.no_grad()
+def eval_points_color_gpu(
+    model: torch.nn.Module,
+    pts: np.ndarray,
+    device: Optional[torch.device] = None,
+    chunk_size: int = 65536,
+) -> Optional[np.ndarray]:
+    """Evaluates learned 3D RGB colors (N, 3) in [0, 1] at arbitrary world points or mesh vertices."""
+    orig = getattr(model, "_orig_mod", model)
+    if not isinstance(orig, HashSCKNetwork) or not getattr(orig, "use_color", False):
+        return None
+    n = len(pts)
+    if n == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    if device is None:
+        device = next(orig.parameters()).device
+
+    was_training = orig.training
+    orig.eval()
+    pts_t = torch.from_numpy(pts).to(device=device, dtype=torch.float32)
+    out = torch.empty((n, 3), device=device, dtype=torch.float32)
+    for s0 in range(0, n, chunk_size):
+        s1 = min(s0 + chunk_size, n)
+        out[s0:s1] = orig.eval_local_3d_color(pts_t[s0:s1])
+    if was_training:
+        orig.train()
+    return np.ascontiguousarray(out.cpu().numpy(), dtype=np.float32)
 
 
 @torch.no_grad()
@@ -3677,6 +3781,7 @@ class LiveServerState:
         self._last_rngs = np.empty((0,), dtype=np.float32)
         self._last_probs = np.empty((0,), dtype=np.float32)
         self._last_local_probs = np.empty((0,), dtype=np.float32)
+        self._last_colors: Optional[np.ndarray] = None
 
     def _pack_blob(
         self,
@@ -3686,11 +3791,12 @@ class LiveServerState:
         rngs: np.ndarray,
         probs: np.ndarray,
         local_probs: np.ndarray,
+        colors: Optional[np.ndarray] = None,
     ) -> bytes:
         meta_bytes = json.dumps(meta).encode("utf-8")
         pad = (-len(meta_bytes)) % 4
         header = struct.pack("<I", len(meta_bytes)) + meta_bytes + (b"\x00" * pad)
-        return (
+        payload = (
             header
             + pts.tobytes()
             + norms.tobytes()
@@ -3698,6 +3804,9 @@ class LiveServerState:
             + probs.tobytes()
             + local_probs.tobytes()
         )
+        if colors is not None:
+            payload += np.ascontiguousarray(colors, dtype=np.float32).tobytes()
+        return payload
 
     def publish(
         self,
@@ -3714,6 +3823,7 @@ class LiveServerState:
         render_ms: float,
         status: str,
         append_loss: bool = True,
+        colors: Optional[np.ndarray] = None,
     ) -> None:
         with self.lock:
             self.version += 1
@@ -3736,14 +3846,16 @@ class LiveServerState:
                 "render_method": self.render_method,
                 "num_points": int(len(pts)),
                 "s_max": self.s_max,
+                "has_color": bool(colors is not None),
             }
             self._last_pts = pts
             self._last_norms = norms
             self._last_rngs = rngs
             self._last_probs = probs
             self._last_local_probs = local_probs
+            self._last_colors = colors
             self.latest_meta = meta
-            self.latest_blob = self._pack_blob(meta, pts, norms, rngs, probs, local_probs)
+            self.latest_blob = self._pack_blob(meta, pts, norms, rngs, probs, local_probs, colors)
 
     def bump_meta_only(self) -> None:
         """Repacks latest cloud with updated pause/method flags so UI reflects clicks instantly."""
@@ -3763,6 +3875,7 @@ class LiveServerState:
                 self._last_rngs,
                 self._last_probs,
                 self._last_local_probs,
+                self._last_colors,
             )
 
     def get_frame_if_newer(self, client_version: int) -> Optional[bytes]:
@@ -3782,6 +3895,7 @@ class LiveServerState:
         iso_level: float,
         grid_res: int,
         epoch_float: float,
+        colors: Optional[np.ndarray] = None,
     ) -> None:
         with self.lock:
             self.mesh_version += 1
@@ -3793,11 +3907,12 @@ class LiveServerState:
                 "iso_level": float(iso_level),
                 "grid_res": int(grid_res),
                 "epoch_float": float(epoch_float),
+                "has_color": bool(colors is not None),
             }
             meta_bytes = json.dumps(meta).encode("utf-8")
             pad = (-len(meta_bytes)) % 4
             header = struct.pack("<I", len(meta_bytes)) + meta_bytes + (b"\x00" * pad)
-            self.latest_mesh_blob = (
+            blob = (
                 header
                 + verts.tobytes()
                 + norms.tobytes()
@@ -3805,6 +3920,9 @@ class LiveServerState:
                 + densities.tobytes()
                 + indices.tobytes()
             )
+            if colors is not None:
+                blob += np.ascontiguousarray(colors, dtype=np.float32).tobytes()
+            self.latest_mesh_blob = blob
 
     def get_mesh_if_newer(self, client_version: int) -> Optional[bytes]:
         with self.lock:
@@ -4131,7 +4249,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--render-method", type=str, choices=["sample", "threshold"], default="sample", help="CDF point extraction mode (default: sample)")
     parser.add_argument("--threshold", type=float, default=0.5, help="CDF threshold when --render-method=threshold (default: 0.5)")
     parser.add_argument("--non-return-threshold", type=float, default=0.5, help="Prune ray if P(non-return) > threshold (default: 0.5)")
-    parser.add_argument("--color-by", type=str, choices=["range", "z", "probability", "local_prob", "density", "normal", "clump"], default="range", help="Initial point color scalar (default: range)")
+    parser.add_argument("--color-by", type=str, choices=["range", "rgb", "z", "probability", "local_prob", "density", "normal", "clump"], default="range", help="Initial point/mesh color scalar (default: range; 'rgb' for learned color head)")
+    parser.add_argument("--use-color", action="store_true", help="(Hash model) Enable 3-channel RGB color head (auto-enabled when dataset contains hit_colors/hit_intensities)")
+    parser.add_argument("--no-color", action="store_true", help="(Hash model) Disable color head even if dataset provides hit_colors/hit_intensities")
+    parser.add_argument("--lambda-color", type=float, default=0.05, help="(Hash model) Slight Smooth-L1 RGB color loss weight for visualization (default: 0.05)")
+    parser.add_argument("--color-detach-hash", action="store_true", help="(Hash model) Detach hash features before color_mlp so color loss never modifies geometry hash tables")
     parser.add_argument("--point-style", type=str, choices=["points", "spheres", "patches", "mesh", "mesh+patches"], default="patches", help="Initial visual style (default: patches)")
     parser.add_argument("--mesh-iso", type=float, default=0.45, help="Initial Marching Cubes iso-level in (0, 1) (default: 0.45)")
     parser.add_argument("--clump-isolate", type=float, default=0.45, help="Difference-of-Gaussians clump isolation strength in [0, 1] (default: 0.45)")
@@ -5255,9 +5377,18 @@ def main() -> None:
     # 1. Load training data from ./data/
     data_dir = Path(args.data_dir)
     rays_o, rays_d, hit_ranges, hit_masks, scene_cfg, train_sensor = load_training_data(data_dir)
+    hit_colors, color_masks = load_training_colors(data_dir, len(rays_o))
+    enable_color = (not args.no_color) and (args.use_color or (hit_colors is not None))
+    if hit_colors is not None and enable_color and args.color_by == "range":
+        args.color_by = "rgb"
+    color_info = (
+        f" | color channel loaded ({(color_masks > 0.5).mean() * 100:.1f}% valid)"
+        if (hit_colors is not None and color_masks is not None)
+        else (" | color channel loaded" if hit_colors is not None else "")
+    )
     print(
         f"Loaded {len(rays_o):,} training rays from '{data_dir}' "
-        f"({(hit_masks > 0).mean() * 100:.1f}% hits)",
+        f"({(hit_masks > 0).mean() * 100:.1f}% hits){color_info}",
         flush=True,
     )
 
@@ -5297,6 +5428,8 @@ def main() -> None:
         rays_d=rays_d,
         hit_ranges=hit_ranges,
         hit_masks=hit_masks,
+        hit_colors=(hit_colors if enable_color else None),
+        color_masks=(color_masks if enable_color else None),
         batch_size=args.batch_size,
         shuffle=True,
         drop_last=True,
@@ -5364,6 +5497,8 @@ def main() -> None:
         if decoder_state is not None and "use_coords_in_cdf" in decoder_state:
             use_coords_in_cdf = bool(decoder_state["use_coords_in_cdf"])
         hash_kwargs["use_coords_in_cdf"] = use_coords_in_cdf
+        hash_kwargs["use_color"] = bool(enable_color)
+        hash_kwargs["color_detach_hash"] = bool(args.color_detach_hash)
         if decoder_state is not None:
             for dk in ("hidden_dim", "cdf_mlp_layers", "n_levels", "n_features", "cdf_mode", "density_act"):
                 if dk in decoder_state:
@@ -5399,7 +5534,16 @@ def main() -> None:
         elif args.freeze_decoder:
             model.freeze_decoder(True)
         if args.freeze_decoder:
-            print("Decoder MLP is FROZEN (SHINE-style; training HashGrid(s) only).", flush=True)
+            if getattr(model, "use_color", False):
+                print("Decoder MLP is FROZEN (SHINE-style; training HashGrid(s) + color_mlp).", flush=True)
+            else:
+                print("Decoder MLP is FROZEN (SHINE-style; training HashGrid(s) only).", flush=True)
+        if getattr(model, "use_color", False):
+            print(
+                f"Color channel: enabled (lambda_color={args.lambda_color:g}, "
+                f"detach_hash={bool(args.color_detach_hash)})",
+                flush=True,
+            )
         args.s_max = float(model.s_max)
         if model.knot_mode == "udf" and not args.udf_online:
             if device.type == "cuda":
@@ -5609,7 +5753,9 @@ def main() -> None:
         n_list: List[np.ndarray] = []
         r_list: List[np.ndarray] = []
         d_list: List[np.ndarray] = []
+        c_list: List[np.ndarray] = []
         i_list: List[np.ndarray] = []
+        has_mesh_color = False
         v_off = 0
         r_off = 0
         for entry in chunk_mesh_cache.values():
@@ -5622,6 +5768,9 @@ def main() -> None:
             cr = entry["regions"]
             r_list.append(cr + np.uint32(r_off))
             d_list.append(entry["densities"])
+            if entry.get("colors") is not None:
+                c_list.append(entry["colors"])
+                has_mesh_color = True
             i_list.append(ci + np.uint32(v_off))
             v_off += len(cv)
             r_off += int(cr.max()) + 1 if len(cr) > 0 else 1
@@ -5632,12 +5781,18 @@ def main() -> None:
             regions = np.ascontiguousarray(np.concatenate(r_list, axis=0), dtype=np.uint32)
             densities = np.ascontiguousarray(np.concatenate(d_list, axis=0), dtype=np.float32)
             indices = np.ascontiguousarray(np.concatenate(i_list, axis=0), dtype=np.uint32)
+            colors = (
+                np.ascontiguousarray(np.concatenate(c_list, axis=0), dtype=np.float32)
+                if (has_mesh_color and len(c_list) == len(v_list))
+                else None
+            )
         else:
             verts = np.empty((0, 3), dtype=np.float32)
             norms = np.empty((0, 3), dtype=np.float32)
             regions = np.empty((0,), dtype=np.uint32)
             densities = np.empty((0,), dtype=np.float32)
             indices = np.empty((0,), dtype=np.uint32)
+            colors = np.empty((0, 3), dtype=np.float32) if enable_color else None
 
         state.publish_mesh(
             verts=verts,
@@ -5649,6 +5804,7 @@ def main() -> None:
             iso_level=iso,
             grid_res=res,
             epoch_float=epoch_float,
+            colors=colors,
         )
 
     def push_mesh(epoch_float: float, step: int, force_eval: bool = False) -> None:
@@ -5812,6 +5968,7 @@ def main() -> None:
                 spacing=v_entry["spacing"],
                 device=device,
             )
+            mesh_colors = eval_points_color_gpu(model=model, pts=verts, device=device)
             chunk_mesh_cache[(cx, cy)] = {
                 "mode": target_mode,
                 "step": step,
@@ -5823,6 +5980,7 @@ def main() -> None:
                 "norms": norms,
                 "regions": regions,
                 "densities": densities,
+                "colors": mesh_colors,
                 "indices": indices,
             }
             any_updated = True
@@ -5876,6 +6034,7 @@ def main() -> None:
                 batch_size=args.batch_size,
                 render_knots=args.render_knots,
             )
+            cloud_colors = eval_points_color_gpu(model=model, pts=pts, device=device)
             render_ms = (time.perf_counter() - t_r0) * 1000.0
             state.publish(
                 pts=pts,
@@ -5891,6 +6050,7 @@ def main() -> None:
                 render_ms=render_ms,
                 status=status,
                 append_loss=append_loss,
+                colors=cloud_colors,
             )
         push_mesh(epoch_float, step)
         push_unobs(epoch_float)
@@ -6034,6 +6194,18 @@ def main() -> None:
                             s_max=args.s_max,
                             unified_crps=not args.no_unified_crps,
                         )
+                        if orig_model.use_color and "hit_color" in batch and args.lambda_color > 0.0:
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                                loss_col = compute_3d_color_loss(
+                                    model=orig_model,
+                                    ray_o=ray_o,
+                                    ray_d=ray_d,
+                                    hit_range=hit_range,
+                                    hit_color=batch["hit_color"],
+                                    hit_mask=hit_mask,
+                                    color_mask=batch.get("color_mask"),
+                                )
+                            loss = loss + float(args.lambda_color) * loss_col
                         if (global_step % orig_model.reg_every) == 0:
                             reg_scale = float(orig_model.reg_every)
                             if orig_model.lambda_curv > 0.0:

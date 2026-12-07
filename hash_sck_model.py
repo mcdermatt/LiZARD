@@ -1468,6 +1468,9 @@ class HashSCKNetwork(nn.Module):
         lambda_hash_l2: float = 2e-3,         # [Fidelity] Fine-level-only L2 decay on hash tables (0 on coarse levels, linearly ramped to 1 on finest level).
         reg_every: int = 8,                   # [Speed] Regularization cadence for 3D curvature + fine hash L2 (8 = <1% overhead with scaled weight).
         perp_jitter: float = 0.0,             # [Fidelity] Training-only 3D Gaussian jitter (m) strictly orthogonal to ray_d (default 0.0 = off).
+        # --- Optional 3D RGB / Reflectivity Color Head (visualization only; zero geometric coupling by default) ---
+        use_color: bool = False,              # [Vis] Enable compact SE(3)-invariant 3-channel RGB color MLP reading hash_grid(x).
+        color_detach_hash: bool = False,      # [Vis, Fidelity] If True, detaches hash features before color_mlp so color loss never modifies geometry hash weights.
     ):
         super().__init__()
         if knot_mode not in ("shift", "udf"):
@@ -1495,6 +1498,8 @@ class HashSCKNetwork(nn.Module):
         self.lambda_hash_l2 = float(lambda_hash_l2)
         self.reg_every = max(1, int(reg_every))
         self.perp_jitter = float(perp_jitter)
+        self.use_color = bool(use_color)
+        self.color_detach_hash = bool(color_detach_hash)
         bound = float(scene_bound) if scene_bound is not None else float(s_max)
 
         # Per-level weights for fine-only L2 decay: 0 on coarse levels (< ctf_start_levels),
@@ -1598,6 +1603,17 @@ class HashSCKNetwork(nn.Module):
             nn.Linear(hidden_dim, 1),
         )
 
+        # 6. Optional SE(3)-Invariant 3D Color Head: hash(x) -> RGB in [0, 1]
+        # Kept independent of cdf_mlp so it trains cleanly even when pretrained density decoder is frozen.
+        if self.use_color:
+            self.color_mlp: Optional[nn.Module] = nn.Sequential(
+                nn.Linear(hash_dim, hidden_dim),
+                nn.ReLU(inplace=True),
+                nn.Linear(hidden_dim, 3),
+            )
+        else:
+            self.color_mlp = None
+
         # Clean initial biases
         self._init_custom_biases()
         self.register_buffer(
@@ -1681,8 +1697,8 @@ class HashSCKNetwork(nn.Module):
                 self._init_custom_biases()
 
     def get_decoder_state(self) -> Dict[str, Any]:
-        """Returns a compact, portable state dict for the shared MLP decoder (cdf_mlp + cdf_out + ray_drop_head)."""
-        return {
+        """Returns a compact, portable state dict for the shared MLP decoder (cdf_mlp + cdf_out + ray_drop_head + optional color_mlp)."""
+        state: Dict[str, Any] = {
             "use_coords_in_cdf": self.use_coords_in_cdf,
             "cdf_mode": self.cdf_mode,
             "density_act": self.density_act,
@@ -1693,22 +1709,31 @@ class HashSCKNetwork(nn.Module):
             "cdf_mlp": {k: v.detach().cpu() for k, v in self.cdf_mlp.state_dict().items()},
             "cdf_out": {k: v.detach().cpu() for k, v in self.cdf_out.state_dict().items()},
             "ray_drop_head": {k: v.detach().cpu() for k, v in self.ray_drop_head.state_dict().items()},
+            "use_color": self.use_color,
         }
+        if self.color_mlp is not None:
+            state["color_mlp"] = {k: v.detach().cpu() for k, v in self.color_mlp.state_dict().items()}
+        return state
 
     def load_decoder_state(self, state: Dict[str, Any], freeze: bool = False) -> None:
-        """Loads pretrained decoder weights (cdf_mlp + cdf_out + ray_drop_head) and optionally freezes them."""
+        """Loads pretrained decoder weights (cdf_mlp + cdf_out + ray_drop_head + optional color_mlp) and optionally freezes them."""
         self.cdf_mlp.load_state_dict(state["cdf_mlp"])
         self.cdf_out.load_state_dict(state["cdf_out"])
         if "ray_drop_head" in state:
             self.ray_drop_head.load_state_dict(state["ray_drop_head"])
+        if self.color_mlp is not None and "color_mlp" in state:
+            self.color_mlp.load_state_dict(state["color_mlp"])
         if freeze:
             self.freeze_decoder(True)
 
-    def freeze_decoder(self, freeze: bool = True) -> None:
-        """Freezes (or unfreezes) the shared MLP decoder modules so only hash grids train."""
+    def freeze_decoder(self, freeze: bool = True, freeze_color: bool = False) -> None:
+        """Freezes (or unfreezes) the shared geometry MLP decoder modules so only hash grids (+ optional color_mlp) train."""
         req = not bool(freeze)
         for mod in (self.cdf_mlp, self.cdf_out, self.ray_drop_head):
             for p in mod.parameters():
+                p.requires_grad_(req)
+        if freeze_color and self.color_mlp is not None:
+            for p in self.color_mlp.parameters():
                 p.requires_grad_(req)
 
     def share_decoder_from(self, source: "HashSCKNetwork", freeze: bool = False) -> None:
@@ -1716,6 +1741,9 @@ class HashSCKNetwork(nn.Module):
         self.cdf_mlp = source.cdf_mlp
         self.cdf_out = source.cdf_out
         self.ray_drop_head = source.ray_drop_head
+        if source.color_mlp is not None:
+            self.color_mlp = source.color_mlp
+            self.use_color = True
         if freeze:
             self.freeze_decoder(True)
 
@@ -1835,6 +1863,33 @@ class HashSCKNetwork(nn.Module):
         else:
             val = 1.0 - torch.exp(-self.density_from_raw(raw))
         return val.reshape(*orig_shape)
+
+    def eval_local_3d_color(self, x: torch.Tensor) -> torch.Tensor:
+        """Evaluates learned 3D RGB color in (0, 1) at arbitrary 3D world points (..., 3) -> (..., 3)."""
+        if self.color_mlp is None:
+            raise RuntimeError("eval_local_3d_color() called on a HashSCKNetwork with use_color=False.")
+        orig_shape = x.shape[:-1]
+        p = x.reshape(-1, 3)
+        h = self.hash_grid(p)
+        if self.color_detach_hash:
+            h = h.detach()
+        rgb = torch.sigmoid(self.color_mlp(h).float())
+        return rgb.reshape(*orig_shape, 3)
+
+    def predict_ray_color(
+        self,
+        ray_o: torch.Tensor,
+        ray_d: torch.Tensor,
+        s_knots: torch.Tensor,
+        c_knots: torch.Tensor,
+    ) -> torch.Tensor:
+        """Volumetric Stieltjes delta-C weighted expected RGB color (B, 3) along rays (detached CDF weights)."""
+        s_mid = 0.5 * (s_knots[:, :-1] + s_knots[:, 1:])  # (B, K-1)
+        x_mid = ray_o.unsqueeze(1) + s_mid.unsqueeze(-1) * ray_d.unsqueeze(1)  # (B, K-1, 3)
+        rgb_mid = self.eval_local_3d_color(x_mid)  # (B, K-1, 3)
+        delta_c = (c_knots[:, 1:] - c_knots[:, :-1]).detach().clamp(min=0.0)  # (B, K-1)
+        w_sum = delta_c.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        return torch.sum((delta_c / w_sum).unsqueeze(-1) * rgb_mid, dim=1)
 
     def _eval_stage_b(
         self,
@@ -2095,6 +2150,40 @@ def compute_hash_sck_loss(
         total_loss = total_loss + lambda_raydrop * loss_raydrop
 
     return total_loss
+
+
+def compute_3d_color_loss(
+    model: torch.nn.Module,
+    ray_o: torch.Tensor,
+    ray_d: torch.Tensor,
+    hit_range: torch.Tensor,
+    hit_color: torch.Tensor,
+    hit_mask: Optional[torch.Tensor] = None,
+    color_mask: Optional[torch.Tensor] = None,
+    beta: float = 0.05,
+) -> torch.Tensor:
+    """Zero-sync surface-point Smooth-L1 RGB color loss at observed LiDAR hit points p* = o + r* d.
+
+    Supervises `model.eval_local_3d_color(p*)` strictly on valid returning rays that have
+    color observations (1 hash lookup per ray -> <1% overhead), keeping geometry CDF training
+    completely decoupled from color gradients when `color_detach_hash=True` or `lambda_color` is small.
+    """
+    orig = getattr(model, "_orig_mod", model)
+    if getattr(orig, "color_mlp", None) is None:
+        return torch.zeros((), device=ray_o.device, dtype=torch.float32)
+
+    pts = ray_o + hit_range.view(-1, 1) * ray_d  # (B, 3)
+    pred_rgb = orig.eval_local_3d_color(pts)     # (B, 3) in (0, 1)
+    target_rgb = hit_color.float().clamp(0.0, 1.0)
+
+    per_ray = F.smooth_l1_loss(pred_rgb.float(), target_rgb, reduction="none", beta=beta).mean(dim=-1)  # (B,)
+    valid = torch.ones_like(per_ray)
+    if hit_mask is not None:
+        valid = valid * (hit_mask.view(-1) > 0.5).float()
+    if color_mask is not None:
+        valid = valid * (color_mask.view(-1) > 0.5).float()
+    denom = valid.sum().clamp(min=1.0)
+    return (per_ray * valid).sum() / denom
 
 
 def compute_3d_curvature_loss(

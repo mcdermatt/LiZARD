@@ -37,8 +37,8 @@ from scipy.spatial.transform import Rotation
 LIDAR_IN_BASE = np.array([0.0, 0.0, 0.124], dtype=np.float64)
 
 
-def read_vilens_pcd(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Reads binary VILENS-SLAM PCD (8 float32 fields) + VIEWPOINT SE(3) pose."""
+def read_vilens_pcd(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Reads binary VILENS-SLAM PCD (8 float32 fields: x,y,z,intensity,nx,ny,nz,curv) + VIEWPOINT SE(3) pose."""
     with open(path, "rb") as f:
         vp = None
         n_pts = 0
@@ -52,11 +52,12 @@ def read_vilens_pcd(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
                 break
         data = np.frombuffer(f.read(), dtype=np.float32).reshape(n_pts, 8)
     xyz_base = data[:, :3].copy()
+    intensity = data[:, 3].copy()
     # VIEWPOINT format: x y z qw qx qy qz
     t_wb = np.array(vp[:3], dtype=np.float64)
     q_xyzw = np.array([vp[4], vp[5], vp[6], vp[3]], dtype=np.float64)
     R_wb = Rotation.from_quat(q_xyzw).as_matrix()
-    return xyz_base, t_wb, R_wb
+    return xyz_base, intensity, t_wb, R_wb
 
 
 def calibrate_elevation_rings(pcds: list[Path], sample_stride: int = 15) -> np.ndarray:
@@ -65,7 +66,7 @@ def calibrate_elevation_rings(pcds: list[Path], sample_stride: int = 15) -> np.n
 
     els = []
     for p in pcds[::sample_stride]:
-        xyz, _, _ = read_vilens_pcd(p)
+        xyz, _, _, _ = read_vilens_pcd(p)
         rel = xyz.astype(np.float64) - LIDAR_IN_BASE
         el = np.degrees(np.arctan2(rel[:, 2], np.hypot(rel[:, 0], rel[:, 1])))
         els.append(el)
@@ -164,6 +165,7 @@ def main() -> None:
     parts_d = []
     parts_r = []
     parts_m = []
+    parts_i = []
     parts_pid = []
 
     total_raw_hits = 0
@@ -176,7 +178,7 @@ def main() -> None:
     ring_mids = 0.5 * (ring_el_deg[:-1] + ring_el_deg[1:])
 
     for pid, p in enumerate(pcds):
-        xyz_base, t_wb, R_wb = read_vilens_pcd(p)
+        xyz_base, intensity, t_wb, R_wb = read_vilens_pcd(p)
         t_shifted = t_wb - origin_offset
         o_w = (R_wb @ LIDAR_IN_BASE + t_shifted).astype(np.float32)
         sensor_positions[pid] = o_w
@@ -187,6 +189,7 @@ def main() -> None:
         valid = np.isfinite(ranges) & (ranges >= s_min)
         rel_b = rel_b[valid]
         ranges = ranges[valid]
+        intensity = np.nan_to_num(intensity[valid], nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
         # Project all real returns onto (64, W) grid to detect continuous sky openings
         el_deg = np.degrees(np.arctan2(rel_b[:, 2], np.hypot(rel_b[:, 0], rel_b[:, 1])))
@@ -205,6 +208,7 @@ def main() -> None:
         if args.hit_subsample > 1:
             rel_b = rel_b[:: args.hit_subsample]
             ranges = ranges[:: args.hit_subsample]
+            intensity = intensity[:: args.hit_subsample]
 
         dirs_b = rel_b / ranges[:, None]
         dirs_w = (dirs_b @ R_wb.T).astype(np.float32)
@@ -213,6 +217,7 @@ def main() -> None:
         in_range = ranges <= s_max
         r_hits = np.where(in_range, ranges, s_max).astype(np.float32)
         m_hits = in_range.astype(np.float32)
+        i_hits = np.where(in_range, intensity, 0.0).astype(np.float32)
         total_raw_hits += int(in_range.sum())
         total_beyond_smax += int((~in_range).sum())
 
@@ -229,16 +234,19 @@ def main() -> None:
             all_d = np.concatenate([dirs_w, sky_dirs_w], axis=0)
             all_r = np.concatenate([r_hits, np.full((n_sky,), s_max, dtype=np.float32)], axis=0)
             all_m = np.concatenate([m_hits, np.zeros((n_sky,), dtype=np.float32)], axis=0)
+            all_i = np.concatenate([i_hits, np.zeros((n_sky,), dtype=np.float32)], axis=0)
         else:
             all_d = dirs_w
             all_r = r_hits
             all_m = m_hits
+            all_i = i_hits
 
         n_scan = len(all_d)
         parts_o.append(np.broadcast_to(o_w[None, :], (n_scan, 3)).copy())
         parts_d.append(all_d)
         parts_r.append(all_r)
         parts_m.append(all_m)
+        parts_i.append(all_i)
         parts_pid.append(np.full((n_scan,), pid, dtype=np.int32))
 
         if (pid + 1) % 100 == 0 or (pid + 1) == len(pcds):
@@ -248,6 +256,7 @@ def main() -> None:
     rays_d = np.concatenate(parts_d, axis=0)
     hit_ranges = np.concatenate(parts_r, axis=0)
     hit_masks = np.concatenate(parts_m, axis=0)
+    hit_intensities = np.concatenate(parts_i, axis=0)
     pose_indices = np.concatenate(parts_pid, axis=0)
 
     n_total = len(rays_o)
@@ -274,6 +283,7 @@ def main() -> None:
         rays_d=rays_d,
         hit_ranges=hit_ranges,
         hit_masks=hit_masks,
+        hit_intensities=hit_intensities,
         pose_indices=pose_indices,
         sensor_positions=sensor_positions,
         sensor_rotations=sensor_rotations,
