@@ -310,6 +310,8 @@ def main() -> None:
             "elevation_max": round(float(ring_el_deg.max()), 2),
             "num_detectors": 64,
             "num_azimuth": W,
+            "min_range": s_min,
+            "max_range": s_max,
             "ring_elevations_deg": [round(float(v), 3) for v in ring_el_deg],
         },
         # Semantic zones of New College 03 (in original slam_x = centered_x + origin_offset[0])

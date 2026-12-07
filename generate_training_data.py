@@ -1562,8 +1562,8 @@ def load_scene_from_config(config_path: Path) -> Tuple[Scene, LidarProjectionMod
         num_azimuth=s_cfg["num_azimuth"],
         azimuth_min=s_cfg.get("azimuth_min", -180.0),
         azimuth_max=s_cfg.get("azimuth_max", 180.0),
-        min_range=s_cfg.get("min_range", 0.05),
-        max_range=s_cfg.get("max_range", 30.0),
+        min_range=s_cfg.get("min_range", cfg.get("s_min", 0.05)),
+        max_range=s_cfg.get("max_range", cfg.get("s_max", cfg.get("max_hit_range", 30.0))),
     )
     return scene, sensor, cfg
 

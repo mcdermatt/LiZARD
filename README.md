@@ -25,6 +25,10 @@ Exploring LiDAR-Based Neural Hazard Fields
 
 * Switch compact `H=64` MLPs in `HashSCKNetwork` to `tcnn.FullyFusedMLP` (FP16 Tensor Core fused MLP) on Ampere+ GPUs (e.g. RTX 3090, where CUDA toolkit/`nvcc` is available) — ~62% of `HashSCKNetwork` step time is currently spent in the small PyTorch MLPs rather than the Triton hash grid. Note: keep FP32 cast before softmax/Root-CRPS loss, pad batch sizes to multiples of 128, and verify `dL/dx` input-gradient support if also switching `HashGrid3D` to `tcnn`.
 
+* Take advantage of the UKF for new-scan registraiton?
+
+* add view dependant ray drop and glass penetration
+
 ## Summary
 
 1. **Exact segment additivity is easy, but it isn't the hard problem.** If $A$ is written as a monotone per-line potential $\Phi(\ell,t)$, you get nonnegativity, monotonicity, $A(\mathbf a,\mathbf a)=0$, additivity and reversal symmetry by construction. No regularization is needed, and the network runs once per ray: every query distance is then closed-form.
